@@ -12,7 +12,8 @@ import {
   enqueueSyncAck,
   listCenters,
   listPdfsByCenter,
-  loadCenterAddresses,
+  loadCenterLineeMercatoRecords,
+  loadCenterZoneRecords,
   removeCenterFromDevice,
   requestPersistentStorage,
 } from './db/indexedDb';
@@ -52,7 +53,12 @@ export default function App() {
 
   const [selectedCenterId, setSelectedCenterId] = useState<string | null>(null);
   const [centerPdfs, setCenterPdfs] = useState<PdfDocumentRecord[]>([]);
-  const [centerAddresses, setCenterAddresses] = useState<AddressRecord[]>([]);
+  const [centerZoneAddresses, setCenterZoneAddresses] = useState<AddressRecord[]>([]);
+  const [centerLineeMercatoAddresses, setCenterLineeMercatoAddresses] = useState<AddressRecord[]>([]);
+  const centerAddresses = useMemo(
+    () => [...centerZoneAddresses, ...centerLineeMercatoAddresses],
+    [centerLineeMercatoAddresses, centerZoneAddresses]
+  );
 
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
   const [showAdminAuthModal, setShowAdminAuthModal] = useState(false);
@@ -256,12 +262,14 @@ export default function App() {
     localCenters.find((c) => c.id === selectedCenterId) ?? null;
 
   const loadLocalCenterArchive = useCallback(async (centerId: string) => {
-    const [pdfs, addresses] = await Promise.all([
+    const [pdfs, zoneRecords, lineeMercatoRecords] = await Promise.all([
       listPdfsByCenter(centerId),
-      loadCenterAddresses(centerId),
+      loadCenterZoneRecords(centerId),
+      loadCenterLineeMercatoRecords(centerId),
     ]);
     setCenterPdfs(pdfs);
-    setCenterAddresses(addresses);
+    setCenterZoneAddresses(zoneRecords);
+    setCenterLineeMercatoAddresses(lineeMercatoRecords);
   }, []);
 
   const handleOpenLocalView = useCallback(
@@ -323,7 +331,8 @@ export default function App() {
       if (selectedCenterId === centerId) {
         setSelectedCenterId(null);
         setCenterPdfs([]);
-        setCenterAddresses([]);
+        setCenterZoneAddresses([]);
+        setCenterLineeMercatoAddresses([]);
         if (view === 'archive' || view === 'operational') {
           setView('home');
         }
@@ -404,6 +413,8 @@ export default function App() {
           center={selectedLocalCenter}
           pdfs={centerPdfs}
           addresses={centerAddresses}
+          zoneAddresses={centerZoneAddresses}
+          lineeMercatoAddresses={centerLineeMercatoAddresses}
           onBack={() => setView('home')}
           onStartOperational={() => setView('operational')}
         />
@@ -413,6 +424,8 @@ export default function App() {
         <OperationalModeScreen
           center={selectedLocalCenter}
           addresses={centerAddresses}
+          zoneAddresses={centerZoneAddresses}
+          lineeMercatoAddresses={centerLineeMercatoAddresses}
           onBack={() => setView('home')}
         />
       )}

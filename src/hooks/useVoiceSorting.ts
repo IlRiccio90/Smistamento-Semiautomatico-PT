@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ReliabilityTier } from '../types/sorting';
+import type { PdfDocumentType, ReliabilityTier } from '../types/sorting';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -106,9 +106,18 @@ export function numberToItalianWord(raw: string): string {
   return clean;
 }
 
-export function formatSpokenZonePhrase(zona: string, subzona: string): string {
-  const zClean = zona.trim();
+export function formatSpokenZonePhrase(
+  zona: string,
+  subzona: string,
+  recordType: PdfDocumentType = 'ZONA'
+): string {
+  const zRaw = zona.trim();
+  const isLm = recordType === 'LINEA_MERCATO' || /^LM\s*\d+/i.test(zRaw);
+  const zClean = zRaw.replace(/^LM\s*/i, '').trim();
   const zWord = numberToItalianWord(zClean);
+  if (isLm) {
+    return `Linea mercato ${zWord}`.replace(/\s+/g, ' ').trim();
+  }
   const subClean = subzona.trim().toUpperCase();
   return `Zona ${zWord} ${subClean}`.replace(/\s+/g, ' ').trim();
 }
@@ -116,10 +125,26 @@ export function formatSpokenZonePhrase(zona: string, subzona: string): string {
 export function formatReliableZoneSpeech(
   zona: string,
   subzona: string,
-  confidence: number
+  confidence: number,
+  recordType: PdfDocumentType = 'ZONA'
 ): string {
-  const zClean = zona.trim();
+  const zRaw = zona.trim();
+  const isLm = recordType === 'LINEA_MERCATO' || /^LM\s*\d+/i.test(zRaw);
+  const zClean = zRaw.replace(/^LM\s*/i, '').trim();
   const zWord = numberToItalianWord(zClean);
+
+  if (isLm) {
+    if (confidence >= 95) {
+      return `Linea mercato ${zWord}`.replace(/\s+/g, ' ').trim();
+    }
+    if (confidence >= 80) {
+      return `Probabile linea mercato ${zWord}`.replace(/\s+/g, ' ').trim();
+    }
+    return `Attenzione. Corrispondenza incerta. Probabile linea mercato ${zWord}`
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   const subClean = subzona.trim().toUpperCase();
   if (confidence >= 95) {
     return `Zona ${zWord} ${subClean}`.replace(/\s+/g, ' ').trim();
@@ -198,6 +223,7 @@ export interface UseVoiceSortingOptions {
 export interface SpeakZoneOptions {
   addressKey?: string;
   force?: boolean;
+  recordType?: PdfDocumentType;
 }
 
 export function useVoiceSorting({ onTranscriptQuery }: UseVoiceSortingOptions) {
@@ -537,7 +563,12 @@ export function useVoiceSorting({ onTranscriptQuery }: UseVoiceSortingOptions) {
       if (options?.addressKey) {
         markAddressRecognized(options.addressKey);
       }
-      const phrase = formatReliableZoneSpeech(zona, subzona, confidence);
+      const phrase = formatReliableZoneSpeech(
+        zona,
+        subzona,
+        confidence,
+        options?.recordType ?? 'ZONA'
+      );
       return speakPhrase(phrase, { force: options?.force });
     },
     [markAddressRecognized, shouldSkipDuplicateAddress, speakPhrase, voiceEnabled]
@@ -636,7 +667,7 @@ export function useVoiceSorting({ onTranscriptQuery }: UseVoiceSortingOptions) {
 
           // Filtra eventuale eco della sintesi vocale
           if (
-            /^(?:attenzione\.?\s+corrispondenza\s+incerta\.?\s+)?(?:probabile\s+)?zona\s+[a-z0-9]+\s+[a-z]{1,2}$/i.test(
+            /^(?:attenzione\.?\s+corrispondenza\s+incerta\.?\s+)?(?:probabile\s+)?(?:zona\s+[a-z0-9]+\s+[a-z]{1,2}|linea\s+mercato\s+[a-z0-9]+)$/i.test(
               text
             )
           ) {

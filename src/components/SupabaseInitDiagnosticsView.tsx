@@ -184,8 +184,8 @@ export function SupabaseInitDiagnosticsView({
                     </p>
                     <pre className="whitespace-pre-wrap break-all select-all">
 {`grant usage on schema public to anon, authenticated;
-grant select on public.centers, public.center_pdfs, public.center_addresses to anon, authenticated;
-grant insert, update, delete on public.centers, public.center_pdfs, public.center_addresses to authenticated;
+grant select on public.centers, public.center_pdfs, public.center_addresses, public.zone, public.linee_mercato to anon, authenticated;
+grant insert, update, delete on public.centers, public.center_pdfs, public.center_addresses, public.zone, public.linee_mercato to authenticated;
 grant select, insert, update on public.admin_profiles to authenticated;
 grant insert on public.activity_logs to anon, authenticated;
 grant select on public.activity_logs to authenticated;

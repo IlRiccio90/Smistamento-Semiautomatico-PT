@@ -446,7 +446,8 @@ export function AdminPanelScreen({
             centerId,
             item.fileName,
             pdfRecord.fileHash || '',
-            pdfRecord.zoneNumber
+            pdfRecord.zoneNumber,
+            pdfRecord.tipo
           );
 
           if (dup.duplicatePdf) {
@@ -598,7 +599,7 @@ export function AdminPanelScreen({
           currentPage: pdfRecord.pageCount,
           totalPages: pdfRecord.pageCount,
           extractedSoFar: addresses.length,
-          message: `Aggiornamento cloud Zona ${pdfRecord.zoneNumber} (${addresses.length.toLocaleString('it-IT')} indirizzi)...`,
+          message: `Aggiornamento cloud ${pdfRecord.tipo === 'LINEA_MERCATO' ? `Linea Mercato ${pdfRecord.zoneNumber}` : `Zona ${pdfRecord.zoneNumber}`} (${addresses.length.toLocaleString('it-IT')} indirizzi)...`,
         });
 
         const result = await adminReimportParsedPdfApi(session.token, pdf.centerId, pdf.id, {
@@ -607,7 +608,7 @@ export function AdminPanelScreen({
         });
 
         try {
-          if (pdf.zoneNumber === '4' || /zona[\s_-]*4\b/i.test(pdf.fileName)) {
+          if (pdf.tipo !== 'LINEA_MERCATO' && (pdf.zoneNumber === '4' || /zona[\s_-]*4\b/i.test(pdf.fileName))) {
             localStorage.setItem(`smistamento_zona4_reimported_v2_${pdf.id}`, 'done');
           }
         } catch {
@@ -622,7 +623,7 @@ export function AdminPanelScreen({
         setSuccessBanner(
           opts?.isAutoZona4
             ? `Importazione Zona 4 rieseguita automaticamente: individuati ${debugStats.validAddressesExtracted.toLocaleString('it-IT')} indirizzi validi (${result.pdf.extractedCount.toLocaleString('it-IT')} univoci salvati · ${debugStats.linesReconstructed} righe ricostruite).`
-            : `PDF "${pdf.fileName}" (Zona ${pdfRecord.zoneNumber}) rielaborato: ${debugStats.validAddressesExtracted.toLocaleString('it-IT')} indirizzi validi estratti (${debugStats.linesReconstructed} righe ricostruite).`
+            : `PDF "${pdf.fileName}" (${pdfRecord.tipo === 'LINEA_MERCATO' ? `Linea Mercato ${pdfRecord.zoneNumber}` : `Zona ${pdfRecord.zoneNumber}`}) rielaborato: ${debugStats.validAddressesExtracted.toLocaleString('it-IT')} indirizzi validi estratti (${debugStats.linesReconstructed} righe ricostruite).`
         );
       } catch (err) {
         setErrorBanner(
@@ -1397,29 +1398,52 @@ export function AdminPanelScreen({
                     </div>
                   ) : (
                     <div className="space-y-2.5">
-                      {centerPdfs.map((pdf) => (
-                        <div
-                          key={pdf.id}
-                          className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                        >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <div className="w-12 h-12 rounded-xl bg-[#003399] text-[#FFD100] flex flex-col items-center justify-center shrink-0 font-mono font-extrabold">
-                              <span className="text-[9px] uppercase text-blue-200 leading-none">
-                                Zona
-                              </span>
-                              <span className="text-lg leading-tight">{pdf.zoneNumber}</span>
+                      {centerPdfs.map((pdf) => {
+                        const isLm = pdf.tipo === 'LINEA_MERCATO';
+                        return (
+                          <div
+                            key={pdf.id}
+                            className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div
+                                className={`w-12 h-12 rounded-xl flex flex-col items-center justify-center shrink-0 font-mono font-extrabold ${
+                                  isLm
+                                    ? 'bg-[#FFD100] text-[#002677] border border-[#002677]/25'
+                                    : 'bg-[#003399] text-[#FFD100]'
+                                }`}
+                              >
+                                <span
+                                  className={`text-[9px] uppercase leading-none ${
+                                    isLm ? 'text-[#002677]/80' : 'text-blue-200'
+                                  }`}
+                                >
+                                  {isLm ? 'LM' : 'Zona'}
+                                </span>
+                                <span className="text-lg leading-tight">{pdf.zoneNumber}</span>
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase shrink-0 ${
+                                      isLm
+                                        ? 'bg-[#002677] text-[#FFD100]'
+                                        : 'bg-blue-50 text-[#003399]'
+                                    }`}
+                                  >
+                                    {isLm ? 'Linea Mercato' : 'Zona'}
+                                  </span>
+                                  <p className="text-sm font-extrabold text-[#0A1628] truncate">
+                                    {pdf.fileName}
+                                  </p>
+                                </div>
+                                <p className="text-xs text-slate-600 tabular-nums mt-0.5">
+                                  {pdf.extractedCount.toLocaleString('it-IT')} indirizzi ·{' '}
+                                  {pdf.pageCount} pag. · {formatBytes(pdf.fileSize)}
+                                  {pdf.versionAdded ? ` · v${pdf.versionAdded}` : ''}
+                                </p>
+                              </div>
                             </div>
-                            <div className="min-w-0">
-                              <p className="text-sm font-extrabold text-[#0A1628] truncate">
-                                {pdf.fileName}
-                              </p>
-                              <p className="text-xs text-slate-600 tabular-nums">
-                                {pdf.extractedCount.toLocaleString('it-IT')} indirizzi ·{' '}
-                                {pdf.pageCount} pag. · {formatBytes(pdf.fileSize)}
-                                {pdf.versionAdded ? ` · v${pdf.versionAdded}` : ''}
-                              </p>
-                            </div>
-                          </div>
 
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
                             <button
@@ -1458,7 +1482,8 @@ export function AdminPanelScreen({
                             </button>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -2147,8 +2172,11 @@ export function AdminPanelScreen({
                   PDF Potenzialmente Duplicato
                 </h3>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Il file <strong>{duplicatePrompt.fileName}</strong> (Zona{' '}
-                  {duplicatePrompt.pdfRecord.zoneNumber}) corrisponde già al libretto{' '}
+                  Il file <strong>{duplicatePrompt.fileName}</strong> (
+                  {duplicatePrompt.pdfRecord.tipo === 'LINEA_MERCATO'
+                    ? `Linea Mercato ${duplicatePrompt.pdfRecord.zoneNumber}`
+                    : `Zona ${duplicatePrompt.pdfRecord.zoneNumber}`}
+                  ) corrisponde già al libretto{' '}
                   <strong>{duplicatePrompt.duplicatePdf.fileName}</strong> ({duplicatePrompt.reason}).
                 </p>
               </div>

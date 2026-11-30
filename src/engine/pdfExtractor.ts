@@ -5,10 +5,15 @@ import type {
   ExtractionProgress,
   PdfDiscardedRecord,
   PdfDocumentRecord,
+  PdfDocumentType,
   PdfExtractionDebugStats,
   PdfExtractionMethod,
 } from '../types/sorting';
-import { normalizeBaseText, parseAddressString } from './normalizer';
+import {
+  expandMultiCivicoAddressLines,
+  normalizeBaseText,
+  parseAddressString,
+} from './normalizer';
 
 if (typeof pdfWorkerUrl === 'string' && pdfWorkerUrl) {
   pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -105,7 +110,11 @@ const NON_SUBZONA_KEYWORDS = new Set([
   'SI',
 ]);
 
-function detectZoneFromTextAndName(sampleTexts: string[], fileName: string): {
+export function detectDocumentTypeAndZone(
+  sampleTexts: string[],
+  fileName: string
+): {
+  tipo: PdfDocumentType;
   zone: string;
   frazionario?: string;
 } {
@@ -114,19 +123,55 @@ function detectZoneFromTextAndName(sampleTexts: string[], fileName: string): {
   const frazMatch = joined.match(/Frazionario\s*:?\s*(\d{4,6})/i);
   const frazionario = frazMatch ? frazMatch[1] : undefined;
 
+  // 1. Verifica esplicita se il PDF è una LINEA MERCATO (testo interno o nome file)
+  const textLmMatch = joined.match(
+    /\b(?:LINEA\s+MERCATO|L\.?\s*M\.?)\s*(?:N\.?\s*|NR\.?\s*|:|-)?\s*([0-9]{1,3}[A-Z]?)\b/i
+  );
+  if (textLmMatch) {
+    return {
+      tipo: 'LINEA_MERCATO',
+      zone: textLmMatch[1].toUpperCase(),
+      frazionario,
+    };
+  }
+
+  const fileLmMatch = fileName.match(
+    /(?:linea[\s_-]*mercato|\bLM)[\s_-]*(?:n\.?\s*)?([0-9]{1,3}[A-Z]?)\b/i
+  );
+  if (fileLmMatch) {
+    return {
+      tipo: 'LINEA_MERCATO',
+      zone: fileLmMatch[1].toUpperCase(),
+      frazionario,
+    };
+  }
+
+  if (/\bLINEA\s+MERCATO\b/i.test(joined) || /linea[\s_-]*mercato/i.test(fileName)) {
+    const fallbackLmNum =
+      joined.match(/(?:Numero\s+Zona|Linea|Zona)\s*:?\s*([0-9]{1,3}[A-Z]?)\b/i)?.[1] ||
+      fileName.match(/\b([0-9]{1,3})\b/)?.[1] ||
+      '1';
+    return {
+      tipo: 'LINEA_MERCATO',
+      zone: fallbackLmNum.toUpperCase(),
+      frazionario,
+    };
+  }
+
+  // 2. Altrimenti è una ZONA ordinaria
   const numZonaMatch = joined.match(/Numero\s+Zona\s*:?\s*([0-9]{1,3}[A-Z]?)/i);
-  if (numZonaMatch) return { zone: numZonaMatch[1].toUpperCase(), frazionario };
+  if (numZonaMatch) return { tipo: 'ZONA', zone: numZonaMatch[1].toUpperCase(), frazionario };
 
   const headerZonaMatch = joined.match(/Zona\s*:\s*([0-9]{1,3}[A-Z]?)\b/i);
-  if (headerZonaMatch) return { zone: headerZonaMatch[1].toUpperCase(), frazionario };
+  if (headerZonaMatch) return { tipo: 'ZONA', zone: headerZonaMatch[1].toUpperCase(), frazionario };
 
   const fileZonaMatch = fileName.match(/zona[\s_-]*([0-9]{1,3}[A-Z]?)/i);
-  if (fileZonaMatch) return { zone: fileZonaMatch[1].toUpperCase(), frazionario };
+  if (fileZonaMatch) return { tipo: 'ZONA', zone: fileZonaMatch[1].toUpperCase(), frazionario };
 
   const fileNumMatch = fileName.match(/\b([0-9]{1,2})\b/);
-  if (fileNumMatch) return { zone: fileNumMatch[1], frazionario };
+  if (fileNumMatch) return { tipo: 'ZONA', zone: fileNumMatch[1], frazionario };
 
-  return { zone: '1', frazionario };
+  return { tipo: 'ZONA', zone: '1', frazionario };
 }
 
 function groupItemsIntoLines(items: PdfTextItem[], yTolerance = 4.5): Array<{ y: number; items: PdfTextItem[] }> {
@@ -565,7 +610,8 @@ export interface GenericStreamResult {
  */
 export function reconstructGenericRecordStream(
   lines: GenericStreamLine[],
-  defaultZone: string
+  defaultZone: string,
+  documentType: PdfDocumentType = 'ZONA'
 ): GenericStreamResult {
   const rows: RawExtractedRow[] = [];
   const discarded: PdfDiscardedRecord[] = [];
@@ -651,6 +697,45 @@ export function reconstructGenericRecordStream(
     // 2. Se NON ha intestazione esplicita (Subzona/Prog), controlla se la riga precedente è incompleta
     //    oppure se questa riga NON inizia una nuova via (es. "GIOVANNI PAOLO I 15", "MAGGIO 12", "VIDARDO")
     if (!hasExplicitHeader && currentRow) {
+      // Gestisce liste verticali di civici sotto una stessa via (es. Linea Mercato con "Via Garibaldi" e poi "20", "22", "24" o "civici: 20, 22, 24")
+      const standaloneCivListMatch = line.match(
+        /^(?:(?:CIVICI|CIV\.?)\s*:?\s*)?(\d{1,4}(?:\s*\/\s*[A-Z0-9]{1,4}|[A-Z]{1,2})?(?:\s*,\s*\d{1,4}(?:\s*\/\s*[A-Z0-9]{1,4}|[A-Z]{1,2})?)*)$/i
+      );
+      if (standaloneCivListMatch && ANY_STREET_KEYWORD_REGEX.test(currentRow.rawAddress)) {
+        const curParsed = parseAddressString(currentRow.rawAddress, currentRow.hintComune);
+        const curComuneSuffix =
+          curParsed.comune && curParsed.comune !== 'SCONOSCIUTO' ? `, ${curParsed.comune}` : '';
+        const streetBase = `${curParsed.tipoStrada} ${curParsed.nomeStrada}`.trim();
+        const civs = standaloneCivListMatch[1]
+          .split(',')
+          .map((c) => c.trim())
+          .filter(Boolean);
+
+        if (civs.length > 0 && curParsed.nomeStrada) {
+          // Se la riga corrente non aveva ancora alcun civico, completala con il primo e clona per i successivi
+          if (curParsed.civico.civicoNum === null && curParsed.civico.civicoStart === null) {
+            currentRow.rawAddress = `${streetBase} ${civs[0]}${curComuneSuffix}`;
+            for (const extraCiv of civs.slice(1)) {
+              rows.push({
+                ...currentRow,
+                prog: String(autoProg++),
+                rawAddress: `${streetBase} ${extraCiv}${curComuneSuffix}`,
+              });
+            }
+          } else {
+            for (const civ of civs) {
+              rows.push({
+                ...currentRow,
+                prog: String(autoProg++),
+                rawAddress: `${streetBase} ${civ}${curComuneSuffix}`,
+              });
+            }
+          }
+          lastRowPage = entry.page;
+          continue;
+        }
+      }
+
       const prevState = analyzeAddressCompleteness(currentRow.rawAddress);
       const startsNewStreet = STREET_STARTER_REGEX.test(line);
 
@@ -695,17 +780,19 @@ export function reconstructGenericRecordStream(
     }
 
     if (hasExplicitHeader && newAddressPart) {
-      // Eventuale suffisso tabella in coda es. "... 2B"
-      const trailingSub = newAddressPart.match(/^(.+?)\s+(?:ZONA\s+)?([0-9]{0,2})([A-Z])$/i);
-      if (
-        trailingSub &&
-        trailingSub[1].length > 8 &&
-        !/\b(?:BIS|TER|QUATER|SCALA|I|V|X)\b/i.test(trailingSub[3]) &&
-        !/,\s*[A-Z'ÀÈÉÌÒÙ\s]+$/i.test(newAddressPart)
-      ) {
-        if (trailingSub[2]) newZona = trailingSub[2];
-        newSubzona = trailingSub[3].toUpperCase();
-        newAddressPart = trailingSub[1].trim();
+      if (documentType !== 'LINEA_MERCATO') {
+        // Eventuale suffisso tabella in coda es. "... 2B"
+        const trailingSub = newAddressPart.match(/^(.+?)\s+(?:ZONA\s+)?([0-9]{0,2})([A-Z])$/i);
+        if (
+          trailingSub &&
+          trailingSub[1].length > 8 &&
+          !/\b(?:BIS|TER|QUATER|SCALA|I|V|X)\b/i.test(trailingSub[3]) &&
+          !/,\s*[A-Z'ÀÈÉÌÒÙ\s]+$/i.test(newAddressPart)
+        ) {
+          if (trailingSub[2]) newZona = trailingSub[2];
+          newSubzona = trailingSub[3].toUpperCase();
+          newAddressPart = trailingSub[1].trim();
+        }
       }
 
       currentRow = {
@@ -834,7 +921,11 @@ export async function extractPdfToCenterRecords(options: {
     const txt = tc.items.map((i) => ('str' in i ? i.str : '')).join(' ');
     headerSamples.push(txt);
   }
-  const { zone: defaultZone, frazionario } = detectZoneFromTextAndName(headerSamples, fileName);
+  const {
+    tipo: documentType,
+    zone: defaultZone,
+    frazionario,
+  } = detectDocumentTypeAndZone(headerSamples, fileName);
 
   const posteRows: RawExtractedRow[] = [];
   const genericStreamLines: GenericStreamLine[] = [];
@@ -965,7 +1056,7 @@ export async function extractPdfToCenterRecords(options: {
           /Libretto\s+di\s+Gita|Informazioni\s+generali\s+di\s+zona|1\.\s+Informazioni\s+generali|Distanze\s+Chilometriche/i.test(
             fullPageText
           );
-        if (!isCoverOrIndex && p >= 2) {
+        if (!isCoverOrIndex && (p >= 2 || documentType === 'LINEA_MERCATO' || totalPages === 1)) {
           usedGenericLines = true;
           const lines = groupItemsIntoLines(items, 4.5);
           for (const l of lines) {
@@ -999,7 +1090,7 @@ export async function extractPdfToCenterRecords(options: {
   // Ricostruisci in un unico stream cross-pagina tutte le righe non-tabellari / OCR
   const genericResult =
     genericStreamLines.length > 0
-      ? reconstructGenericRecordStream(genericStreamLines, defaultZone)
+      ? reconstructGenericRecordStream(genericStreamLines, defaultZone, documentType)
       : {
           rows: [],
           linesRead: 0,
@@ -1040,58 +1131,79 @@ export async function extractPdfToCenterRecords(options: {
       continue;
     }
 
-    const parsed = parseAddressString(cleanAddr, row.hintComune);
-    if (!parsed.nomeStradaNorm) {
-      discardedRecords.push({
-        page: row.startPage,
-        subzona: row.subzona,
-        prog: row.prog,
-        rawText: cleanAddr,
-        reason: 'Nome strada assente dopo normalizzazione indirizzo.',
-      });
-      continue;
-    }
+    const expandedAddresses = expandMultiCivicoAddressLines(
+      cleanAddr,
+      documentType === 'LINEA_MERCATO'
+    );
 
-    // Chiave di deduplicazione: include frazione per non collassare località omonime senza civico
-    const dedupeKey = `${row.zona}|${row.subzona}|${parsed.comuneNorm}|${parsed.frazione}|${parsed.tipoStradaNorm}|${parsed.nomeStradaNorm}|${parsed.civico.civicoRaw}|${row.scala}`;
-    if (dedupeSeen.has(dedupeKey)) {
-      discardedRecords.push({
-        page: row.startPage,
-        subzona: row.subzona,
-        prog: row.prog,
-        rawText: cleanAddr,
-        reason: `Duplicato esatto nella stessa Zona/Subzona (${row.zona}${row.subzona}).`,
-      });
-      continue;
-    }
-    dedupeSeen.add(dedupeKey);
+    for (const expandedAddr of expandedAddresses) {
+      const parsed = parseAddressString(expandedAddr, row.hintComune);
+      if (!parsed.nomeStradaNorm) {
+        discardedRecords.push({
+          page: row.startPage,
+          subzona: row.subzona,
+          prog: row.prog,
+          rawText: expandedAddr,
+          reason: 'Nome strada assente dopo normalizzazione indirizzo.',
+        });
+        continue;
+      }
 
-    addresses.push({
-      id: crypto.randomUUID(),
-      centerId,
-      pdfId,
-      zona: row.zona || defaultZone,
-      subzona: (row.subzona || 'A').toUpperCase(),
-      prog: row.prog,
-      comune: normalizeBaseText(parsed.comune) || 'SCONOSCIUTO',
-      comuneNorm: parsed.comuneNorm,
-      frazione: parsed.frazione,
-      tipoStrada: parsed.tipoStrada,
-      tipoStradaNorm: parsed.tipoStradaNorm,
-      nomeStrada: parsed.nomeStrada,
-      nomeStradaNorm: parsed.nomeStradaNorm,
-      nomeTokens: parsed.nomeTokens,
-      civicoRaw: parsed.civico.civicoRaw,
-      civicoNum: parsed.civico.civicoNum,
-      civicoSuffix: parsed.civico.civicoSuffix,
-      civicoStart: parsed.civico.civicoStart,
-      civicoEnd: parsed.civico.civicoEnd,
-      parity: parsed.civico.parity,
-      isSnc: parsed.civico.isSnc,
-      scala: row.scala,
-      note: row.note,
-      rawAddress: cleanAddr,
-    });
+      const effectiveZona =
+        documentType === 'LINEA_MERCATO'
+          ? defaultZone
+          : row.zona || defaultZone;
+      const effectiveSubzona =
+        documentType === 'LINEA_MERCATO'
+          ? ''
+          : (row.subzona || 'A').toUpperCase();
+
+      // Chiave di deduplicazione: include tipo e frazione per non collassare località omonime senza civico
+      const dedupeKey = `${documentType}|${effectiveZona}|${effectiveSubzona}|${parsed.comuneNorm}|${parsed.frazione}|${parsed.tipoStradaNorm}|${parsed.nomeStradaNorm}|${parsed.civico.civicoRaw}|${row.scala}`;
+      if (dedupeSeen.has(dedupeKey)) {
+        discardedRecords.push({
+          page: row.startPage,
+          subzona: effectiveSubzona,
+          prog: row.prog,
+          rawText: expandedAddr,
+          reason:
+            documentType === 'LINEA_MERCATO'
+              ? `Duplicato esatto nella stessa Linea Mercato (LM${effectiveZona}).`
+              : `Duplicato esatto nella stessa Zona/Subzona (${effectiveZona}${effectiveSubzona}).`,
+        });
+        continue;
+      }
+      dedupeSeen.add(dedupeKey);
+
+      addresses.push({
+        id: crypto.randomUUID(),
+        centerId,
+        pdfId,
+        tipo: documentType,
+        lineaMercato: documentType === 'LINEA_MERCATO' ? effectiveZona : undefined,
+        zona: effectiveZona,
+        subzona: effectiveSubzona,
+        prog: row.prog,
+        comune: normalizeBaseText(parsed.comune) || 'SCONOSCIUTO',
+        comuneNorm: parsed.comuneNorm,
+        frazione: parsed.frazione,
+        tipoStrada: parsed.tipoStrada,
+        tipoStradaNorm: parsed.tipoStradaNorm,
+        nomeStrada: parsed.nomeStrada,
+        nomeStradaNorm: parsed.nomeStradaNorm,
+        nomeTokens: parsed.nomeTokens,
+        civicoRaw: parsed.civico.civicoRaw,
+        civicoNum: parsed.civico.civicoNum,
+        civicoSuffix: parsed.civico.civicoSuffix,
+        civicoStart: parsed.civico.civicoStart,
+        civicoEnd: parsed.civico.civicoEnd,
+        parity: parsed.civico.parity,
+        isSnc: parsed.civico.isSnc,
+        scala: row.scala,
+        note: row.note,
+        rawAddress: expandedAddr,
+      });
+    }
   }
 
   let extractionMethod: PdfExtractionMethod = 'native';
@@ -1142,6 +1254,7 @@ export async function extractPdfToCenterRecords(options: {
     centerId,
     fileName,
     fileHash,
+    tipo: documentType,
     zoneNumber: defaultZone,
     frazionario,
     fileSize: buffer.byteLength,

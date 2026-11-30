@@ -1,5 +1,6 @@
 import type {
   AddressRecord,
+  PdfDocumentType,
   ReliabilityTier,
   ScoreBreakdown,
   SearchMatch,
@@ -22,8 +23,14 @@ interface ComuneCandidateInfo {
 export interface CenterSearchIndex {
   centerId: string;
   records: AddressRecord[];
+  zoneRecords: AddressRecord[];
+  lineeMercatoRecords: AddressRecord[];
   comuni: ComuneCandidateInfo[];
+  zoneComuni: ComuneCandidateInfo[];
+  lineeMercatoComuni: ComuneCandidateInfo[];
   recordsByComune: Map<string, AddressRecord[]>;
+  zoneByComune: Map<string, AddressRecord[]>;
+  lineeMercatoByComune: Map<string, AddressRecord[]>;
 }
 
 const indexCache = new Map<string, { count: number; versionSig: string; index: CenterSearchIndex }>();
@@ -32,18 +39,16 @@ export function invalidateCenterIndex(centerId: string) {
   indexCache.delete(centerId);
 }
 
-export function buildCenterIndex(centerId: string, records: AddressRecord[]): CenterSearchIndex {
-  const versionSig =
-    records.length > 0
-      ? `${records[0].id}:${records[records.length - 1].id}:${records.length}`
-      : '0';
-  const cached = indexCache.get(centerId);
-  if (cached && cached.count === records.length && cached.versionSig === versionSig) {
-    return cached.index;
-  }
+function isLineaMercatoRecord(rec: AddressRecord): boolean {
+  return rec.tipo === 'LINEA_MERCATO' || /^LM\s*\d+/i.test(rec.zona || '');
+}
 
+function indexGroup(records: AddressRecord[]): {
+  comuni: ComuneCandidateInfo[];
+  byComune: Map<string, AddressRecord[]>;
+} {
   const comuniMap = new Map<string, ComuneCandidateInfo>();
-  const recordsByComune = new Map<string, AddressRecord[]>();
+  const byComune = new Map<string, AddressRecord[]>();
 
   for (const r of records) {
     if (r.comuneNorm && !comuniMap.has(r.comuneNorm)) {
@@ -53,19 +58,80 @@ export function buildCenterIndex(centerId: string, records: AddressRecord[]): Ce
         tokens: r.comuneNorm.split(/\s+/).filter(Boolean),
       });
     }
-    const list = recordsByComune.get(r.comuneNorm) ?? [];
+    const list = byComune.get(r.comuneNorm) ?? [];
     list.push(r);
-    recordsByComune.set(r.comuneNorm, list);
+    byComune.set(r.comuneNorm, list);
   }
+
+  return {
+    comuni: Array.from(comuniMap.values()),
+    byComune,
+  };
+}
+
+export function buildCenterIndex(
+  centerId: string,
+  zoneOrAllRecords: AddressRecord[],
+  explicitLineeMercatoRecords?: AddressRecord[]
+): CenterSearchIndex {
+  const zoneRecords: AddressRecord[] = [];
+  const lineeMercatoRecords: AddressRecord[] = [];
+
+  if (explicitLineeMercatoRecords) {
+    for (const r of zoneOrAllRecords) {
+      zoneRecords.push(r.tipo === 'ZONA' ? r : { ...r, tipo: 'ZONA' });
+    }
+    for (const r of explicitLineeMercatoRecords) {
+      const lmNum = r.lineaMercato || r.zona.replace(/^LM\s*/i, '');
+      lineeMercatoRecords.push(
+        r.tipo === 'LINEA_MERCATO' && r.lineaMercato === lmNum
+          ? r
+          : { ...r, tipo: 'LINEA_MERCATO', lineaMercato: lmNum, zona: lmNum, subzona: '' }
+      );
+    }
+  } else {
+    for (const r of zoneOrAllRecords) {
+      if (isLineaMercatoRecord(r)) {
+        const lmNum = r.lineaMercato || r.zona.replace(/^LM\s*/i, '');
+        lineeMercatoRecords.push({
+          ...r,
+          tipo: 'LINEA_MERCATO',
+          lineaMercato: lmNum,
+          zona: lmNum,
+          subzona: '',
+        });
+      } else {
+        zoneRecords.push(r.tipo === 'ZONA' ? r : { ...r, tipo: 'ZONA' });
+      }
+    }
+  }
+
+  const allRecords = [...zoneRecords, ...lineeMercatoRecords];
+  const versionSig = `${zoneRecords.length}:${lineeMercatoRecords.length}:${zoneRecords[0]?.id ?? ''}:${lineeMercatoRecords[0]?.id ?? ''}:${allRecords[allRecords.length - 1]?.id ?? ''}`;
+
+  const cached = indexCache.get(centerId);
+  if (cached && cached.count === allRecords.length && cached.versionSig === versionSig) {
+    return cached.index;
+  }
+
+  const zoneGrouped = indexGroup(zoneRecords);
+  const lmGrouped = indexGroup(lineeMercatoRecords);
+  const allGrouped = indexGroup(allRecords);
 
   const index: CenterSearchIndex = {
     centerId,
-    records,
-    comuni: Array.from(comuniMap.values()),
-    recordsByComune,
+    records: allRecords,
+    zoneRecords,
+    lineeMercatoRecords,
+    comuni: allGrouped.comuni,
+    zoneComuni: zoneGrouped.comuni,
+    lineeMercatoComuni: lmGrouped.comuni,
+    recordsByComune: allGrouped.byComune,
+    zoneByComune: zoneGrouped.byComune,
+    lineeMercatoByComune: lmGrouped.byComune,
   };
 
-  indexCache.set(centerId, { count: records.length, versionSig, index });
+  indexCache.set(centerId, { count: allRecords.length, versionSig, index });
   return index;
 }
 
@@ -354,13 +420,11 @@ function scoreStreetTokens(
   const recCoverage = usedRecIndices.size / recTokens.length;
   const compactSim = stringSimilarity(qCompact, rCompact);
 
-  // Ordine invertito completo (es. "ALCIDE DE GASPERI" <-> "DE GASPERI ALCIDE") merita affidabilità piena
   const allQueryTokensExact = exactTokenRatio >= 0.99 && recCoverage >= 0.99;
   if (allQueryTokensExact) {
     return { ratio: 0.995, exactTokenRatio: 1, fuzzyAmount: 0 };
   }
 
-  // Se tutti i token pronunciati sono esatti ma mancano nome di battesimo/titoli nel parlato (es. "Via De Gasperi" -> "VIA DE GASPERI ALCIDE")
   if (exactTokenRatio >= 0.99 && queryTokens.length >= 1) {
     return {
       ratio: Math.min(0.985, 0.92 + recCoverage * 0.06),
@@ -381,9 +445,14 @@ function scoreStreetTokens(
 function scoreCivico(
   queryCivico: { num: number; suffix: string } | null,
   record: AddressRecord
-): { score: number; mode: ScoreBreakdown['civicoMatched']; civicoConfidence: number } {
+): {
+  score: number;
+  mode: ScoreBreakdown['civicoMatched'];
+  civicoConfidence: number;
+  suffixConflict: boolean;
+} {
   if (!queryCivico) {
-    return { score: 0, mode: 'none', civicoConfidence: 0.96 };
+    return { score: 0, mode: 'none', civicoConfidence: 0.96, suffixConflict: false };
   }
 
   const { num, suffix } = queryCivico;
@@ -391,40 +460,54 @@ function scoreCivico(
   if (record.civicoNum !== null && record.civicoNum === num) {
     if (suffix && record.civicoSuffix) {
       if (suffix === record.civicoSuffix) {
-        return { score: 1200, mode: 'exact', civicoConfidence: 1.0 };
+        return { score: 1200, mode: 'exact', civicoConfidence: 1.0, suffixConflict: false };
       }
-      return { score: 860, mode: 'exact', civicoConfidence: 0.88 };
+      return { score: 860, mode: 'exact', civicoConfidence: 0.88, suffixConflict: true };
     }
     if (!suffix && !record.civicoSuffix) {
-      return { score: 1200, mode: 'exact', civicoConfidence: 1.0 };
+      return { score: 1200, mode: 'exact', civicoConfidence: 1.0, suffixConflict: false };
     }
-    return { score: 1050, mode: 'exact', civicoConfidence: 0.96 };
+    if (suffix && !record.civicoSuffix) {
+      return { score: 1050, mode: 'exact', civicoConfidence: 0.96, suffixConflict: false };
+    }
+    // Record richiede un barrato specifico (es. 24/A), query chiede 24 senza suffisso
+    return { score: 920, mode: 'exact', civicoConfidence: 0.91, suffixConflict: true };
   }
 
   if (record.civicoStart !== null && record.civicoEnd !== null) {
     if (num >= record.civicoStart && num <= record.civicoEnd) {
       const isEven = num % 2 === 0;
       if (record.parity === 'even' && !isEven) {
-        return { score: -250, mode: 'none', civicoConfidence: 0.45 };
+        return { score: -250, mode: 'none', civicoConfidence: 0.45, suffixConflict: false };
       }
       if (record.parity === 'odd' && isEven) {
-        return { score: -250, mode: 'none', civicoConfidence: 0.45 };
+        return { score: -250, mode: 'none', civicoConfidence: 0.45, suffixConflict: false };
       }
-      return { score: 1120, mode: 'range', civicoConfidence: 0.99 };
+      return { score: 1120, mode: 'range', civicoConfidence: 0.99, suffixConflict: false };
     }
   }
 
   if (record.civicoNum !== null) {
     const diff = Math.abs(record.civicoNum - num);
     if (diff <= 4) {
-      return { score: 250 - diff * 30, mode: 'street-fallback', civicoConfidence: 0.84 };
+      return {
+        score: 250 - diff * 30,
+        mode: 'street-fallback',
+        civicoConfidence: 0.84,
+        suffixConflict: false,
+      };
     }
     if (diff <= 20) {
-      return { score: 110, mode: 'street-fallback', civicoConfidence: 0.78 };
+      return {
+        score: 110,
+        mode: 'street-fallback',
+        civicoConfidence: 0.78,
+        suffixConflict: false,
+      };
     }
   }
 
-  return { score: 40, mode: 'street-fallback', civicoConfidence: 0.74 };
+  return { score: 40, mode: 'street-fallback', civicoConfidence: 0.74, suffixConflict: false };
 }
 
 export function getReliabilityMeta(confidence: number): {
@@ -438,6 +521,27 @@ export function getReliabilityMeta(confidence: number): {
     return { tier: 'medium', label: 'Verificare' };
   }
   return { tier: 'low', label: 'Bassa affidabilità' };
+}
+
+function buildDisplayCodeForRecord(
+  record: AddressRecord,
+  recordType: PdfDocumentType
+): {
+  code: string;
+  lineaMercatoNumber?: string;
+  lineaMercatoLabel?: string;
+} {
+  if (recordType === 'LINEA_MERCATO') {
+    const lmNum = (record.lineaMercato || record.zona.replace(/^LM\s*/i, '') || '1').trim();
+    return {
+      code: `LM${lmNum}`,
+      lineaMercatoNumber: lmNum,
+      lineaMercatoLabel: `Linea Mercato ${lmNum}`,
+    };
+  }
+  return {
+    code: `${record.zona}${record.subzona}`,
+  };
 }
 
 export interface SearchQueryOptions {
@@ -465,6 +569,8 @@ export function searchAddressInIndex(
       detectedTipo: null,
       detectedStreetQuery: '',
       detectedCivico: null,
+      matchedSource: null,
+      ordinaryFallback: null,
       best: null,
       alternatives: [],
       elapsedMs: performance.now() - t0,
@@ -505,26 +611,39 @@ export function searchAddressInIndex(
     canonicalizeItalianPhonetics(streetTokens.join(' ')).split(/\s+/).filter(Boolean)
   );
 
-  const primaryPool = matchedComune
-    ? index.recordsByComune.get(matchedComune.comuneNorm) ?? index.records
-    : index.records;
-
   const evaluatePool = (
     pool: AddressRecord[],
-    comuneMatchedInPool: boolean
-  ): Array<{ match: SearchMatch; rawConf: number }> => {
-    const results: Array<{ match: SearchMatch; rawConf: number }> = [];
+    recordType: PdfDocumentType,
+    comuneMatchedInPool: boolean,
+    comuniCatalogLength: number,
+    strictCivicoOnly = false
+  ): Array<{ match: SearchMatch; rawConf: number; streetRatio: number }> => {
+    const results: Array<{ match: SearchMatch; rawConf: number; streetRatio: number }> = [];
 
     for (const rec of pool) {
       const { ratio: streetRatio, fuzzyAmount } = scoreStreetTokens(queryStreetTokens, rec);
-      if (queryStreetTokens.length > 0 && streetRatio < 0.36) continue;
+      if (strictCivicoOnly) {
+        if (queryStreetTokens.length === 0 || streetRatio < 0.72) continue;
+      } else if (queryStreetTokens.length > 0 && streetRatio < 0.36) {
+        continue;
+      }
+
+      const {
+        score: civicoScore,
+        mode: civicoMatched,
+        civicoConfidence,
+        suffixConflict,
+      } = scoreCivico(queryCivico, rec);
+
+      // Le Linee Mercato rappresentano eccezioni SOLO per civici specifici (mai fallback generico sulla via!)
+      if (strictCivicoOnly) {
+        const isExactOrRange = civicoMatched === 'exact' || civicoMatched === 'range';
+        if (!isExactOrRange) continue;
+        if (suffixConflict && queryCivico?.suffix && rec.civicoSuffix) continue;
+      }
 
       const comuneScore = comuneMatchedInPool ? Math.round(4500 * comuneMatchConf) : 0;
       const streetScore = Math.round(streetRatio * 3000);
-      const { score: civicoScore, mode: civicoMatched, civicoConfidence } = scoreCivico(
-        queryCivico,
-        rec
-      );
       const tipoScore =
         detectedTipo && rec.tipoStradaNorm === detectedTipo
           ? 200
@@ -534,24 +653,21 @@ export function searchAddressInIndex(
 
       const totalScore = comuneScore + streetScore + civicoScore + tipoScore;
 
-      // Calcolo affidabilità 0-100 multi-fattore
       const comuneFactor = comuneMatchedInPool
         ? isExactComune
           ? 1.0
           : comuneMatchConf
-        : index.comuni.length <= 1
+        : comuniCatalogLength <= 1
           ? 0.96
-          : 0.72; // Se il centro ha più comuni e non è stato specificato, leggera riduzione affidabilità
+          : 0.72;
       const streetFactor = queryStreetTokens.length === 0 ? 0.65 : streetRatio;
-      const fuzzyPenalty = Math.round(fuzzyAmount * 14) + (comuneMatchedInPool && !isExactComune ? 6 : 0);
-      const tipoPenalty =
-        detectedTipo && rec.tipoStradaNorm !== detectedTipo ? 4 : 0;
+      const fuzzyPenalty =
+        Math.round(fuzzyAmount * 14) + (comuneMatchedInPool && !isExactComune ? 6 : 0);
+      const tipoPenalty = detectedTipo && rec.tipoStradaNorm !== detectedTipo ? 4 : 0;
       const speechPenalty = speechQuality < 0.85 ? Math.round((0.92 - speechQuality) * 28) : 0;
 
       const baseQuality =
-        comuneFactor * 34 +
-        streetFactor * 44 +
-        civicoConfidence * 22;
+        comuneFactor * 34 + streetFactor * 44 + civicoConfidence * 22;
 
       const rawConf = Math.max(
         5,
@@ -559,12 +675,17 @@ export function searchAddressInIndex(
       );
 
       const { tier, label } = getReliabilityMeta(rawConf);
+      const displayMeta = buildDisplayCodeForRecord(rec, recordType);
 
       results.push({
         rawConf,
+        streetRatio,
         match: {
           record: rec,
-          code: `${rec.zona}${rec.subzona}`,
+          recordType,
+          code: displayMeta.code,
+          lineaMercatoNumber: displayMeta.lineaMercatoNumber,
+          lineaMercatoLabel: displayMeta.lineaMercatoLabel,
           confidence: rawConf,
           reliabilityTier: tier,
           reliabilityLabel: label,
@@ -594,57 +715,157 @@ export function searchAddressInIndex(
     return results;
   };
 
-  let scored = evaluatePool(primaryPool, Boolean(matchedComune));
-  if (scored.length === 0 && matchedComune) {
-    scored = evaluatePool(index.records, false);
-  }
-
-  // Deduplica candidati mantenendo le migliori zone/subzone o vie distinte
-  const distinctMatches: SearchMatch[] = [];
-  const seenKeys = new Set<string>();
-  for (const item of scored) {
-    const rec = item.match.record;
-    const key = `${item.match.code}|${rec.comuneNorm}|${rec.nomeStradaNorm}`;
-    if (!seenKeys.has(key) || (distinctMatches.length === 0 && item.match.breakdown.civicoMatched === 'exact')) {
-      seenKeys.add(key);
-      distinctMatches.push(item.match);
+  const dedupeRankedMatches = (
+    scored: Array<{ match: SearchMatch; rawConf: number; streetRatio: number }>
+  ): SearchMatch[] => {
+    const distinct: SearchMatch[] = [];
+    const seenKeys = new Set<string>();
+    for (const item of scored) {
+      const rec = item.match.record;
+      const key = `${item.match.recordType}|${item.match.code}|${rec.comuneNorm}|${rec.nomeStradaNorm}`;
+      if (
+        !seenKeys.has(key) ||
+        (distinct.length === 0 && item.match.breakdown.civicoMatched === 'exact')
+      ) {
+        seenKeys.add(key);
+        distinct.push(item.match);
+      }
+      if (distinct.length >= 6) break;
     }
-    if (distinctMatches.length >= 6) break;
-  }
+    return distinct;
+  };
 
-  let best = distinctMatches[0] ?? null;
+  const applyAmbiguityPenalty = (distinctMatches: SearchMatch[]): SearchMatch | null => {
+    let best = distinctMatches[0] ?? null;
+    if (best && distinctMatches.length > 1) {
+      const competingDiffZone = distinctMatches.find((alt) => alt.code !== best!.code);
+      if (competingDiffZone) {
+        const scoreGap = best.breakdown.totalScore - competingDiffZone.breakdown.totalScore;
+        const ratioGap = scoreGap / Math.max(1, best.breakdown.totalScore);
+        let ambiguityPenalty = 0;
+        if (ratioGap < 0.04) ambiguityPenalty = 14;
+        else if (ratioGap < 0.09) ambiguityPenalty = 8;
 
-  // Penalità per ambiguità se esiste una seconda zona/subzona diversa con punteggio molto vicino
-  if (best && distinctMatches.length > 1) {
-    const competingDiffZone = distinctMatches.find((alt) => alt.code !== best!.code);
-    if (competingDiffZone) {
-      const scoreGap =
-        best.breakdown.totalScore - competingDiffZone.breakdown.totalScore;
-      const ratioGap = scoreGap / Math.max(1, best.breakdown.totalScore);
-      let ambiguityPenalty = 0;
-      if (ratioGap < 0.04) ambiguityPenalty = 14;
-      else if (ratioGap < 0.09) ambiguityPenalty = 8;
+        if (ambiguityPenalty > 0) {
+          const adjustedConf = Math.max(5, best.confidence - ambiguityPenalty);
+          const meta = getReliabilityMeta(adjustedConf);
+          best = {
+            ...best,
+            confidence: adjustedConf,
+            reliabilityTier: meta.tier,
+            reliabilityLabel: meta.label,
+            breakdown: {
+              ...best.breakdown,
+              ambiguityPenalty,
+            },
+          };
+        }
+      }
+    }
+    return best;
+  };
 
-      if (ambiguityPenalty > 0) {
-        const adjustedConf = Math.max(5, best.confidence - ambiguityPenalty);
-        const meta = getReliabilityMeta(adjustedConf);
-        best = {
-          ...best,
-          confidence: adjustedConf,
-          reliabilityTier: meta.tier,
-          reliabilityLabel: meta.label,
-          breakdown: {
-            ...best.breakdown,
-            ambiguityPenalty,
-          },
+  // ============================================================================
+  // PRIORITA' DI RICERCA: ZONE vs LINEE_MERCATO
+  // CASO 1 (senza civico): IGNORA completamente LINEE_MERCATO -> interroga solo ZONE
+  // CASO 2 (con civico): interroga PRIMA LINEE_MERCATO; se il civico non è gestito -> ZONE
+  // ============================================================================
+
+  // Valutazione Zona Ordinaria (sempre necessaria come risultato primario nel Caso 1 o fallback nel Caso 2)
+  const searchZoneRecords = (): {
+    distinct: SearchMatch[];
+    best: SearchMatch | null;
+    bestStreetRatio: number;
+  } => {
+    const primaryPool = matchedComune
+      ? index.zoneByComune.get(matchedComune.comuneNorm) ?? []
+      : index.zoneRecords;
+
+    let scored = evaluatePool(
+      primaryPool,
+      'ZONA',
+      Boolean(matchedComune && primaryPool.length > 0),
+      index.comuni.length,
+      false
+    );
+    if (scored.length === 0 && matchedComune) {
+      scored = evaluatePool(index.zoneRecords, 'ZONA', false, index.comuni.length, false);
+    }
+    const distinct = dedupeRankedMatches(scored);
+    const best = applyAmbiguityPenalty(distinct);
+    return {
+      distinct,
+      best,
+      bestStreetRatio: scored[0]?.streetRatio ?? 0,
+    };
+  };
+
+  if (queryCivico !== null && index.lineeMercatoRecords.length > 0) {
+    // CASO 2: civico presente -> interroga PRIMA la tabella LINEE_MERCATO
+    const lmPool = matchedComune
+      ? index.lineeMercatoByComune.get(matchedComune.comuneNorm) ?? []
+      : index.lineeMercatoRecords;
+
+    const lmScored =
+      lmPool.length > 0
+        ? evaluatePool(
+            lmPool,
+            'LINEA_MERCATO',
+            Boolean(matchedComune),
+            index.comuni.length,
+            true
+          )
+        : [];
+
+    if (lmScored.length > 0) {
+      const zoneOutcome = searchZoneRecords();
+      const topLmStreetRatio = lmScored[0].streetRatio;
+
+      // Verifica che una zona ordinaria non abbia una via palesemente più aderente (es. match parziale su LM vs esatto su ZONA)
+      const zoneHasMuchStrongerStreet =
+        zoneOutcome.best !== null &&
+        zoneOutcome.bestStreetRatio - topLmStreetRatio > 0.16 &&
+        topLmStreetRatio < 0.85;
+
+      if (!zoneHasMuchStrongerStreet) {
+        const distinctLm = dedupeRankedMatches(lmScored);
+        const bestLm = applyAmbiguityPenalty(distinctLm);
+
+        const alternatives = distinctLm.slice(1, 4).map((alt, idx) => {
+          const cappedConf = bestLm
+            ? Math.min(alt.confidence, Math.max(5, bestLm.confidence - 2 - idx))
+            : alt.confidence;
+          const meta = getReliabilityMeta(cappedConf);
+          return {
+            ...alt,
+            confidence: cappedConf,
+            reliabilityTier: meta.tier,
+            reliabilityLabel: meta.label,
+          };
+        });
+
+        return {
+          queryRaw: rawQuery,
+          detectedComune: matchedComune?.comuneOriginal ?? null,
+          detectedTipo,
+          detectedStreetQuery: queryStreetTokens.join(' '),
+          detectedCivico: queryCivico,
+          matchedSource: 'LINEA_MERCATO',
+          ordinaryFallback: zoneOutcome.best,
+          best: bestLm,
+          alternatives,
+          elapsedMs: performance.now() - t0,
         };
       }
     }
   }
 
-  // Le 3 migliori alternative ordinate per affidabilità decrescente (mai superiore al risultato principale)
-  const alternatives = distinctMatches.slice(1, 4).map((alt, idx) => {
-    const cappedConf = best ? Math.min(alt.confidence, Math.max(5, best.confidence - 2 - idx)) : alt.confidence;
+  // CASO 1 (nessun civico -> Linee Mercato mai interrogate) oppure CASO 2 con civico non in Linea Mercato -> Zona ordinaria
+  const zoneOutcome = searchZoneRecords();
+  const alternatives = zoneOutcome.distinct.slice(1, 4).map((alt, idx) => {
+    const cappedConf = zoneOutcome.best
+      ? Math.min(alt.confidence, Math.max(5, zoneOutcome.best.confidence - 2 - idx))
+      : alt.confidence;
     const meta = getReliabilityMeta(cappedConf);
     return {
       ...alt,
@@ -660,7 +881,9 @@ export function searchAddressInIndex(
     detectedTipo,
     detectedStreetQuery: queryStreetTokens.join(' '),
     detectedCivico: queryCivico,
-    best,
+    matchedSource: zoneOutcome.best ? 'ZONA' : null,
+    ordinaryFallback: null,
+    best: zoneOutcome.best,
     alternatives,
     elapsedMs: performance.now() - t0,
   };

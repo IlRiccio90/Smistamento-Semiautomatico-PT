@@ -33,6 +33,8 @@ import type {
 interface OperationalModeScreenProps {
   center: DeliveryCenter;
   addresses: AddressRecord[];
+  zoneAddresses?: AddressRecord[];
+  lineeMercatoAddresses?: AddressRecord[];
   onBack: () => void;
 }
 
@@ -70,6 +72,8 @@ function getTierStyles(tier: ReliabilityTier) {
 export function OperationalModeScreen({
   center,
   addresses,
+  zoneAddresses,
+  lineeMercatoAddresses,
   onBack,
 }: OperationalModeScreenProps) {
   const [manualQuery, setManualQuery] = useState('');
@@ -83,8 +87,8 @@ export function OperationalModeScreen({
   } | null>(null);
 
   const searchIndex = useMemo(
-    () => buildCenterIndex(center.id, addresses),
-    [center.id, addresses]
+    () => buildCenterIndex(center.id, zoneAddresses ?? addresses, lineeMercatoAddresses),
+    [addresses, center.id, lineeMercatoAddresses, zoneAddresses]
   );
 
   const speakZoneRef = useRef<
@@ -129,6 +133,7 @@ export function OperationalModeScreen({
             timestamp: Date.now(),
             query: cleaned,
             code: best.code,
+            recordType: best.recordType,
             comune: best.record.comune,
             indirizzo: `${best.record.tipoStrada} ${best.record.nomeStrada}${best.record.civicoRaw ? ' ' + best.record.civicoRaw : ''}`,
             confidence: best.confidence,
@@ -142,6 +147,7 @@ export function OperationalModeScreen({
           speakZoneRef.current(best.record.zona, best.record.subzona, best.confidence, {
             addressKey,
             force: options?.forceSpeak,
+            recordType: best.recordType,
           });
         }
       }
@@ -289,10 +295,19 @@ export function OperationalModeScreen({
         {/* HUGE RELIABILITY-COLORED FULL-DISPLAY RESULT CARD */}
         {bestMatch && tierStyles ? (
           <section
-            className={`flex-1 flex flex-col items-center justify-center rounded-3xl border-2 p-5 sm:p-8 shadow-2xl min-h-[220px] sm:min-h-[280px] text-center transition-colors ${tierStyles.card}`}
+            className={`flex-1 flex flex-col items-center justify-center rounded-3xl border-2 p-5 sm:p-8 shadow-2xl min-h-[220px] sm:min-h-[280px] text-center transition-colors ${tierStyles.card} ${
+              bestMatch.recordType === 'LINEA_MERCATO'
+                ? 'ring-4 ring-[#FFD100] shadow-[0_0_40px_rgba(255,209,0,0.28)]'
+                : ''
+            }`}
           >
-            {/* Stato Affidabilità & Percentuale */}
+            {/* Stato Affidabilità & Percentuale + Evidenza Linea Mercato */}
             <div className="flex flex-wrap items-center justify-center gap-2.5 mb-2">
+              {bestMatch.recordType === 'LINEA_MERCATO' && (
+                <span className="px-3.5 py-1 rounded-xl text-xs sm:text-sm font-black uppercase tracking-wider bg-[#002677] text-[#FFD100] border-2 border-[#FFD100] shadow-md">
+                  LINEA MERCATO
+                </span>
+              )}
               <span
                 className={`px-3 py-1 rounded-xl text-xs sm:text-sm font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 ${tierStyles.badge}`}
               >
@@ -313,16 +328,29 @@ export function OperationalModeScreen({
                   bestMatch.record.zona,
                   bestMatch.record.subzona,
                   bestMatch.confidence,
-                  { addressKey: bestMatch.record.id, force: true }
+                  {
+                    addressKey: bestMatch.record.id,
+                    force: true,
+                    recordType: bestMatch.recordType,
+                  }
                 );
               }}
               title="Tocca per riascoltare"
-              className="my-1 font-mono font-black tracking-tight leading-none text-[6rem] sm:text-[8.5rem] md:text-[10rem] tabular-nums select-none active:scale-95 transition-transform"
+              className={`my-1 font-mono font-black tracking-tight leading-none tabular-nums select-none active:scale-95 transition-transform ${
+                bestMatch.recordType === 'LINEA_MERCATO'
+                  ? 'text-[5rem] sm:text-[7.5rem] md:text-[9rem] px-5 py-2 rounded-3xl bg-[#002677]/90 text-[#FFD100] border-2 border-[#FFD100] shadow-lg'
+                  : 'text-[6rem] sm:text-[8.5rem] md:text-[10rem]'
+              }`}
             >
               {bestMatch.code}
             </button>
 
-            <div className="space-y-1 max-w-xl">
+            <div className="space-y-1 max-w-xl mt-2">
+              {bestMatch.recordType === 'LINEA_MERCATO' && (
+                <p className="text-sm sm:text-base font-black uppercase tracking-wide text-[#002677] bg-[#FFD100] inline-block px-3 py-0.5 rounded-lg mb-1">
+                  {bestMatch.lineaMercatoLabel || `Linea Mercato ${bestMatch.lineaMercatoNumber || bestMatch.record.zona}`} · Eccezione civico specifico
+                </p>
+              )}
               <p className="text-base sm:text-xl font-extrabold">
                 {bestMatch.record.tipoStrada} {bestMatch.record.nomeStrada}
                 {bestMatch.record.civicoRaw ? ` ${bestMatch.record.civicoRaw}` : ''}
@@ -332,12 +360,18 @@ export function OperationalModeScreen({
                 {bestMatch.record.frazione ? ` · ${bestMatch.record.frazione}` : ''}
                 {bestMatch.record.note ? ` · ${bestMatch.record.note}` : ''}
               </p>
+              {bestMatch.recordType === 'LINEA_MERCATO' && searchResult?.ordinaryFallback && (
+                <p className={`text-xs font-bold ${tierStyles.subText}`}>
+                  Zona ordinaria senza eccezione: {searchResult.ordinaryFallback.code}
+                </p>
+              )}
               <p className={`pt-1 text-xs font-semibold ${tierStyles.subText}`}>
                 Voce: “
                 {formatReliableZoneSpeech(
                   bestMatch.record.zona,
                   bestMatch.record.subzona,
-                  bestMatch.confidence
+                  bestMatch.confidence,
+                  bestMatch.recordType
                 )}
                 ”
               </p>
@@ -371,7 +405,11 @@ export function OperationalModeScreen({
                             alt.record.zona,
                             alt.record.subzona,
                             alt.confidence,
-                            { addressKey: alt.record.id, force: true }
+                            {
+                              addressKey: alt.record.id,
+                              force: true,
+                              recordType: alt.recordType,
+                            }
                           );
                         }}
                         className={`min-h-[48px] px-3 py-2 rounded-xl text-left transition-colors ${tierStyles.altBtn}`}
@@ -386,8 +424,10 @@ export function OperationalModeScreen({
                         </div>
                         <p className="text-[11px] font-bold truncate mt-0.5">
                           {alt.record.nomeStrada}
+                          {alt.record.civicoRaw ? ` ${alt.record.civicoRaw}` : ''}
                         </p>
                         <p className="text-[10px] opacity-80 truncate">
+                          {alt.recordType === 'LINEA_MERCATO' ? 'Linea Mercato · ' : ''}
                           {alt.record.comune}
                         </p>
                       </button>

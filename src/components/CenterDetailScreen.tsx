@@ -18,6 +18,8 @@ interface CenterDetailScreenProps {
   center: DeliveryCenter;
   pdfs: PdfDocumentRecord[];
   addresses: AddressRecord[];
+  zoneAddresses?: AddressRecord[];
+  lineeMercatoAddresses?: AddressRecord[];
   onBack: () => void;
   onStartOperational: () => void;
 }
@@ -29,10 +31,20 @@ const METHOD_LABELS: Record<PdfDocumentRecord['extractionMethod'], string> = {
   ai: 'OCR Avanzato',
 };
 
+function getAddressDisplayCode(r: AddressRecord): string {
+  if (r.tipo === 'LINEA_MERCATO' || /^LM\s*\d+/i.test(r.zona)) {
+    const num = (r.lineaMercato || r.zona).replace(/^LM\s*/i, '').trim();
+    return `LM${num}`;
+  }
+  return `${r.zona}${r.subzona}`;
+}
+
 export function CenterDetailScreen({
   center,
   pdfs,
   addresses,
+  zoneAddresses,
+  lineeMercatoAddresses,
   onBack,
   onStartOperational,
 }: CenterDetailScreenProps) {
@@ -43,8 +55,8 @@ export function CenterDetailScreen({
   const [displayLimit, setDisplayLimit] = useState(80);
 
   const searchIndex = useMemo(
-    () => buildCenterIndex(center.id, addresses),
-    [center.id, addresses]
+    () => buildCenterIndex(center.id, zoneAddresses ?? addresses, lineeMercatoAddresses),
+    [addresses, center.id, lineeMercatoAddresses, zoneAddresses]
   );
 
   const filteredAddresses = useMemo(() => {
@@ -69,14 +81,14 @@ export function CenterDetailScreen({
         }
       }
       return list.filter((r) => {
-        if (zoneFilter !== 'ALL' && `${r.zona}${r.subzona}` !== zoneFilter) return false;
+        if (zoneFilter !== 'ALL' && getAddressDisplayCode(r) !== zoneFilter) return false;
         if (comuneFilter !== 'ALL' && r.comune !== comuneFilter) return false;
         return true;
       });
     }
 
     return addresses.filter((r) => {
-      if (zoneFilter !== 'ALL' && `${r.zona}${r.subzona}` !== zoneFilter) return false;
+      if (zoneFilter !== 'ALL' && getAddressDisplayCode(r) !== zoneFilter) return false;
       if (comuneFilter !== 'ALL' && r.comune !== comuneFilter) return false;
       return true;
     });
@@ -85,7 +97,7 @@ export function CenterDetailScreen({
   const zoneSubzoneOptions = useMemo(() => {
     const set = new Set<string>();
     for (const a of addresses) {
-      set.add(`${a.zona}${a.subzona}`);
+      set.add(getAddressDisplayCode(a));
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'it', { numeric: true }));
   }, [addresses]);
@@ -225,7 +237,7 @@ export function CenterDetailScreen({
                   <option value="ALL">Tutte le Zone ({zoneSubzoneOptions.length})</option>
                   {zoneSubzoneOptions.map((z) => (
                     <option key={z} value={z}>
-                      Zona {z}
+                      {z.startsWith('LM') ? `Linea Mercato ${z.slice(2)}` : `Zona ${z}`}
                     </option>
                   ))}
                 </select>
@@ -244,33 +256,49 @@ export function CenterDetailScreen({
             ) : (
               <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
                 <div className="divide-y divide-slate-100">
-                  {filteredAddresses.slice(0, displayLimit).map((addr) => (
-                    <div
-                      key={addr.id}
-                      className="p-3.5 sm:px-5 flex items-center justify-between gap-3 hover:bg-slate-50/80"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-bold text-[#0A1628] truncate">
-                          {addr.tipoStrada} {addr.nomeStrada}
-                          {addr.civicoRaw ? (
-                            <span className="font-mono text-[#003399] ml-1.5">
-                              {addr.civicoRaw}
-                            </span>
-                          ) : null}
-                        </p>
-                        <p className="text-xs text-slate-600 mt-0.5 truncate">
-                          {addr.comune}
-                          {addr.frazione ? ` (${addr.frazione})` : ''}
-                          {addr.note ? ` · ${addr.note}` : ''}
-                          {addr.scala ? ` · Scala ${addr.scala}` : ''}
-                        </p>
+                  {filteredAddresses.slice(0, displayLimit).map((addr) => {
+                    const isLm = addr.tipo === 'LINEA_MERCATO' || /^LM\s*\d+/i.test(addr.zona);
+                    const code = getAddressDisplayCode(addr);
+                    return (
+                      <div
+                        key={addr.id}
+                        className="p-3.5 sm:px-5 flex items-center justify-between gap-3 hover:bg-slate-50/80"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isLm && (
+                              <span className="px-2 py-0.5 rounded-md bg-[#002677] text-[#FFD100] text-[10px] font-black uppercase shrink-0">
+                                Linea Mercato
+                              </span>
+                            )}
+                            <p className="text-sm font-bold text-[#0A1628] truncate">
+                              {addr.tipoStrada} {addr.nomeStrada}
+                              {addr.civicoRaw ? (
+                                <span className="font-mono text-[#003399] ml-1.5">
+                                  {addr.civicoRaw}
+                                </span>
+                              ) : null}
+                            </p>
+                          </div>
+                          <p className="text-xs text-slate-600 mt-0.5 truncate">
+                            {addr.comune}
+                            {addr.frazione ? ` (${addr.frazione})` : ''}
+                            {addr.note ? ` · ${addr.note}` : ''}
+                            {addr.scala ? ` · Scala ${addr.scala}` : ''}
+                          </p>
+                        </div>
+                        <div
+                          className={`font-mono font-extrabold text-base sm:text-lg px-3 py-1.5 rounded-xl shrink-0 tabular-nums ${
+                            isLm
+                              ? 'bg-[#002677] text-[#FFD100] ring-2 ring-[#FFD100]'
+                              : 'bg-[#FFD100] text-[#002677]'
+                          }`}
+                        >
+                          {code}
+                        </div>
                       </div>
-                      <div className="font-mono font-extrabold text-base sm:text-lg px-3 py-1.5 rounded-xl bg-[#FFD100] text-[#002677] shrink-0 tabular-nums">
-                        {addr.zona}
-                        {addr.subzona}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 {filteredAddresses.length > displayLimit && (
@@ -298,34 +326,56 @@ export function CenterDetailScreen({
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {pdfs.map((pdf) => (
-                  <div
-                    key={pdf.id}
-                    className="bg-white rounded-2xl border border-slate-200 p-4 flex items-center gap-3.5"
-                  >
-                    <div className="w-12 h-12 rounded-xl bg-[#003399] text-[#FFD100] flex flex-col items-center justify-center shrink-0 font-mono font-extrabold">
-                      <span className="text-[9px] uppercase tracking-wider text-blue-200 leading-none">
-                        Zona
-                      </span>
-                      <span className="text-lg leading-tight tabular-nums">
-                        {pdf.zoneNumber}
-                      </span>
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <p className="text-sm font-extrabold text-[#0A1628] truncate">
-                          {pdf.fileName}
-                        </p>
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                {pdfs.map((pdf) => {
+                  const isLm = pdf.tipo === 'LINEA_MERCATO';
+                  return (
+                    <div
+                      key={pdf.id}
+                      className="bg-white rounded-2xl border border-slate-200 p-4 flex items-center gap-3.5"
+                    >
+                      <div
+                        className={`w-12 h-12 rounded-xl flex flex-col items-center justify-center shrink-0 font-mono font-extrabold ${
+                          isLm
+                            ? 'bg-[#FFD100] text-[#002677] border border-[#002677]/25'
+                            : 'bg-[#003399] text-[#FFD100]'
+                        }`}
+                      >
+                        <span
+                          className={`text-[9px] uppercase tracking-wider leading-none ${
+                            isLm ? 'text-[#002677]/80' : 'text-blue-200'
+                          }`}
+                        >
+                          {isLm ? 'LM' : 'Zona'}
+                        </span>
+                        <span className="text-lg leading-tight tabular-nums">
+                          {pdf.zoneNumber}
+                        </span>
                       </div>
-                      <p className="text-xs text-slate-600 mt-0.5 tabular-nums">
-                        {pdf.extractedCount.toLocaleString('it-IT')} indirizzi ·{' '}
-                        {pdf.pageCount} pagine · {METHOD_LABELS[pdf.extractionMethod]}
-                        {pdf.frazionario ? ` · Fraz. ${pdf.frazionario}` : ''}
-                      </p>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase shrink-0 ${
+                              isLm
+                                ? 'bg-[#002677] text-[#FFD100]'
+                                : 'bg-blue-50 text-[#003399]'
+                            }`}
+                          >
+                            {isLm ? 'Linea Mercato' : 'Zona'}
+                          </span>
+                          <p className="text-sm font-extrabold text-[#0A1628] truncate">
+                            {pdf.fileName}
+                          </p>
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        </div>
+                        <p className="text-xs text-slate-600 mt-0.5 tabular-nums">
+                          {pdf.extractedCount.toLocaleString('it-IT')} indirizzi ·{' '}
+                          {pdf.pageCount} pagine · {METHOD_LABELS[pdf.extractionMethod]}
+                          {pdf.frazionario ? ` · Fraz. ${pdf.frazionario}` : ''}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

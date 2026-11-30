@@ -308,7 +308,8 @@ async function startServer() {
         req.params.centerId,
         String(req.body?.fileName || ''),
         String(req.body?.fileHash || ''),
-        String(req.body?.zoneNumber || '')
+        String(req.body?.zoneNumber || ''),
+        req.body?.tipo === 'LINEA_MERCATO' ? 'LINEA_MERCATO' : 'ZONA'
       );
       res.json(result);
     } catch (err) {

@@ -528,3 +528,81 @@ export function parseAddressString(rawAddress: string, hintComune = ''): ParsedA
     civico,
   };
 }
+
+const PURE_CIVICO_TOKEN_REGEX =
+  /^\d{1,4}(?:\s*\/\s*[A-Z0-9]{1,4}|[A-Z]{1,2})?(?:\s+(?:BIS|TER|QUATER))?$/i;
+
+/**
+ * Espande righe che contengono liste multiple di civici su una stessa via
+ * (tipico dei libretti Linee Mercato, es. "Via Garibaldi 20, 22, 24, 26" o "Via Garibaldi civici: 20, 22, 24, 26").
+ */
+export function expandMultiCivicoAddressLines(
+  rawAddress: string,
+  allowSpaceList = false
+): string[] {
+  const cleaned = rawAddress
+    .replace(/\b(?:CIVICI|CIV\.?|NUMERI)\s*:\s*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return [];
+
+  const segments = cleaned
+    .split(/[,;]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (segments.length >= 2) {
+    let civStartIdx = 1;
+    while (civStartIdx < segments.length && PURE_CIVICO_TOKEN_REGEX.test(segments[civStartIdx])) {
+      civStartIdx++;
+    }
+    const trailingPureCivici = segments.slice(1, civStartIdx);
+
+    if (trailingPureCivici.length >= 1) {
+      const first = segments[0];
+      const firstTrailMatch = first.match(
+        /^(.+?)\s+(\d{1,4}(?:\s*\/\s*[A-Z0-9]{1,4}|[A-Z]{1,2})?(?:\s+(?:BIS|TER|QUATER))?)$/i
+      );
+      const trailingNonCivici = segments.slice(civStartIdx);
+      const suffix = trailingNonCivici.length > 0 ? `, ${trailingNonCivici.join(', ')}` : '';
+
+      if (firstTrailMatch && trailingPureCivici.length >= 1) {
+        const streetBase = firstTrailMatch[1].trim();
+        const firstCiv = firstTrailMatch[2].trim();
+        if (streetBase.length >= 3 && /[A-Za-zÀ-ÖØ-öø-ÿ]/.test(streetBase)) {
+          const allCivici = [firstCiv, ...trailingPureCivici];
+          return allCivici.map((civ) => `${streetBase} ${civ}${suffix}`);
+        }
+      } else if (trailingPureCivici.length >= 2 && /[A-Za-zÀ-ÖØ-öø-ÿ]/.test(first)) {
+        return trailingPureCivici.map((civ) => `${first} ${civ}${suffix}`);
+      }
+    }
+  }
+
+  if (allowSpaceList) {
+    const commaIdx = cleaned.indexOf(',');
+    const streetPart = commaIdx >= 0 ? cleaned.slice(0, commaIdx).trim() : cleaned;
+    const suffix = commaIdx >= 0 ? `, ${cleaned.slice(commaIdx + 1).trim()}` : '';
+    const tokens = streetPart.split(/\s+/).filter(Boolean);
+
+    let trailCount = 0;
+    for (let i = tokens.length - 1; i >= 1; i--) {
+      if (/^\d{1,4}(?:\/[A-Z0-9]{1,4}|[A-Z]{1,2})?$/i.test(tokens[i])) {
+        trailCount++;
+      } else {
+        break;
+      }
+    }
+
+    if (trailCount >= 2 && tokens.length - trailCount >= 2) {
+      const streetBase = tokens.slice(0, tokens.length - trailCount).join(' ');
+      if (/[A-Za-zÀ-ÖØ-öø-ÿ]/.test(streetBase)) {
+        const civici = tokens.slice(tokens.length - trailCount);
+        return civici.map((civ) => `${streetBase} ${civ}${suffix}`);
+      }
+    }
+  }
+
+  return [cleaned];
+}
+

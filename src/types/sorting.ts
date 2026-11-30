@@ -46,11 +46,14 @@ export interface PdfExtractionDebugStats {
   parserModeUsed: 'poste-table' | 'generic-multiline' | 'ocr' | 'mixed';
 }
 
+export type PdfDocumentType = 'ZONA' | 'LINEA_MERCATO';
+
 export interface PdfDocumentRecord {
   id: string;
   centerId: string;
   fileName: string;
   fileHash?: string;
+  tipo: PdfDocumentType;
   zoneNumber: string;
   frazionario?: string;
   storagePath?: string;
@@ -66,6 +69,8 @@ export interface AddressRecord {
   id: string;
   centerId: string;
   pdfId: string;
+  tipo?: PdfDocumentType;
+  lineaMercato?: string;
   zona: string;
   subzona: string;
   prog: string;
@@ -116,7 +121,10 @@ export interface ScoreBreakdown {
 
 export interface SearchMatch {
   record: AddressRecord;
-  code: string; // e.g. "2B"
+  recordType: PdfDocumentType;
+  code: string; // e.g. "2B" or "LM15"
+  lineaMercatoNumber?: string;
+  lineaMercatoLabel?: string; // e.g. "Linea Mercato 15"
   confidence: number; // 0..100
   reliabilityTier: ReliabilityTier;
   reliabilityLabel: string;
@@ -129,6 +137,8 @@ export interface SearchOutput {
   detectedTipo: string | null;
   detectedStreetQuery: string;
   detectedCivico: { num: number; suffix: string } | null;
+  matchedSource?: PdfDocumentType | null;
+  ordinaryFallback?: SearchMatch | null;
   best: SearchMatch | null;
   alternatives: SearchMatch[];
   elapsedMs: number;
@@ -139,6 +149,7 @@ export interface SortingHistoryItem {
   timestamp: number;
   query: string;
   code: string;
+  recordType?: PdfDocumentType;
   comune: string;
   indirizzo: string;
   confidence: number;
@@ -211,6 +222,10 @@ export interface CloudSyncDeltaResponse {
   deletedPdfIds: string[];
   upsertedAddresses: AddressRecord[];
   deletedAddressIds: string[];
+  upsertedZone?: AddressRecord[];
+  deletedZoneIds?: string[];
+  upsertedLineeMercato?: AddressRecord[];
+  deletedLineaMercatoIds?: string[];
 }
 
 export interface AdminAuthDiagnostics {

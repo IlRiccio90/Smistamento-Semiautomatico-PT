@@ -10,6 +10,7 @@ import type {
   CloudSyncDeltaResponse,
   DeliveryCenter,
   PdfDocumentRecord,
+  PdfDocumentType,
 } from '../types/sorting';
 
 const INITIAL_ADMIN_EMAIL = 'andrea.graziano90@hotmail.it';
@@ -119,7 +120,58 @@ function throwIfPgError(err: PostgrestError | null, fallback: string) {
   }
 }
 
-// ---- MAPPERS ----
+// ---- MAPPERS & SEPARATE TABLES (ZONE / LINEE_MERCATO) ----
+
+let splitTablesSupportCache: boolean | null = null;
+
+function isMissingSplitSchemaError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === '42703' ||
+    msg.includes('could not find the table') ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache')
+  );
+}
+
+async function hasSplitTables(sb: SupabaseClient): Promise<boolean> {
+  if (splitTablesSupportCache !== null) return splitTablesSupportCache;
+  const [zRes, lmRes, pRes] = await Promise.all([
+    sb.from('zone').select('id').limit(1),
+    sb.from('linee_mercato').select('id').limit(1),
+    sb.from('center_pdfs').select('tipo').limit(1),
+  ]);
+  if (
+    isMissingSplitSchemaError(zRes.error) ||
+    isMissingSplitSchemaError(lmRes.error) ||
+    isMissingSplitSchemaError(pRes.error)
+  ) {
+    splitTablesSupportCache = false;
+    return false;
+  }
+  if (!zRes.error && !lmRes.error && !pRes.error) {
+    splitTablesSupportCache = true;
+    return true;
+  }
+  // In caso di altri errori (es. rete temporanea), non memorizzare cache negativa permanente
+  return false;
+}
+
+function inferPdfTipo(rawTipo: unknown, fileName: string, zoneNumber: string): PdfDocumentType {
+  if (rawTipo === 'LINEA_MERCATO') return 'LINEA_MERCATO';
+  if (rawTipo === 'ZONA') return 'ZONA';
+  if (
+    /linea[\s_-]*mercato|\bLM[\s_-]*[0-9]{1,3}\b/i.test(fileName) ||
+    /^LM\s*[0-9]{1,3}/i.test(zoneNumber)
+  ) {
+    return 'LINEA_MERCATO';
+  }
+  return 'ZONA';
+}
 
 function mapCenterRow(row: Record<string, unknown>): DeliveryCenter {
   return {
@@ -137,12 +189,16 @@ function mapCenterRow(row: Record<string, unknown>): DeliveryCenter {
 }
 
 function mapPdfRow(row: Record<string, unknown>): PdfDocumentRecord {
+  const fileName = String(row.file_name || '');
+  const rawZone = String(row.zone_number || '1');
+  const tipo = inferPdfTipo(row.tipo, fileName, rawZone);
   return {
     id: String(row.id),
     centerId: String(row.center_id),
-    fileName: String(row.file_name || ''),
+    fileName,
     fileHash: String(row.file_hash || ''),
-    zoneNumber: String(row.zone_number || '1'),
+    tipo,
+    zoneNumber: tipo === 'LINEA_MERCATO' ? rawZone.replace(/^LM\s*/i, '') : rawZone,
     frazionario: row.frazionario ? String(row.frazionario) : undefined,
     storagePath: row.storage_path ? String(row.storage_path) : undefined,
     fileSize: Number(row.file_size ?? 0),
@@ -154,13 +210,27 @@ function mapPdfRow(row: Record<string, unknown>): PdfDocumentRecord {
   };
 }
 
-function mapAddressRow(row: Record<string, unknown>): AddressRecord {
+function mapAddressRow(
+  row: Record<string, unknown>,
+  forcedTipo?: PdfDocumentType
+): AddressRecord {
+  const rawZona = String(row.zona || '');
+  const tipo: PdfDocumentType =
+    forcedTipo ??
+    (row.tipo === 'LINEA_MERCATO' || /^LM\s*\d+/i.test(rawZona) ? 'LINEA_MERCATO' : 'ZONA');
+  const cleanLm =
+    tipo === 'LINEA_MERCATO'
+      ? String(row.linea_mercato || rawZona || '').replace(/^LM\s*/i, '')
+      : undefined;
+
   return {
     id: String(row.id),
     centerId: String(row.center_id),
     pdfId: String(row.pdf_id),
-    zona: String(row.zona || ''),
-    subzona: String(row.subzona || ''),
+    tipo,
+    lineaMercato: cleanLm,
+    zona: tipo === 'LINEA_MERCATO' ? cleanLm || rawZona : rawZona,
+    subzona: tipo === 'LINEA_MERCATO' ? '' : String(row.subzona || ''),
     prog: String(row.prog || ''),
     comune: String(row.comune || ''),
     comuneNorm: String(row.comune_norm || ''),
@@ -188,11 +258,12 @@ function mapAddressRow(row: Record<string, unknown>): AddressRecord {
   };
 }
 
-function addressToDbRow(addr: AddressRecord, versionChanged: number) {
+function addressToZoneDbRow(addr: AddressRecord, versionChanged: number) {
   return {
     id: addr.id,
     center_id: addr.centerId,
     pdf_id: addr.pdfId,
+    tipo: 'ZONA',
     zona: addr.zona,
     subzona: addr.subzona,
     prog: addr.prog,
@@ -219,8 +290,76 @@ function addressToDbRow(addr: AddressRecord, versionChanged: number) {
   };
 }
 
-async function fetchAllCenterAddresses(
+function addressToLineaMercatoDbRow(addr: AddressRecord, versionChanged: number) {
+  const cleanLm = (addr.lineaMercato || addr.zona || '').replace(/^LM\s*/i, '');
+  return {
+    id: addr.id,
+    center_id: addr.centerId,
+    pdf_id: addr.pdfId,
+    tipo: 'LINEA_MERCATO',
+    linea_mercato: cleanLm,
+    zona: cleanLm,
+    subzona: '',
+    prog: addr.prog,
+    comune: addr.comune,
+    comune_norm: addr.comuneNorm,
+    frazione: addr.frazione,
+    tipo_strada: addr.tipoStrada,
+    tipo_strada_norm: addr.tipoStradaNorm,
+    nome_strada: addr.nomeStrada,
+    nome_strada_norm: addr.nomeStradaNorm,
+    nome_tokens: addr.nomeTokens,
+    civico_raw: addr.civicoRaw,
+    civico_num: addr.civicoNum,
+    civico_suffix: addr.civicoSuffix,
+    civico_start: addr.civicoStart,
+    civico_end: addr.civicoEnd,
+    parity: addr.parity,
+    is_snc: addr.isSnc,
+    scala: addr.scala,
+    note: addr.note,
+    raw_address: addr.rawAddress,
+    version_changed: versionChanged,
+    deleted: false,
+  };
+}
+
+function addressToLegacyDbRow(addr: AddressRecord, versionChanged: number) {
+  const isLm = addr.tipo === 'LINEA_MERCATO';
+  const cleanLm = (addr.lineaMercato || addr.zona || '').replace(/^LM\s*/i, '');
+  return {
+    id: addr.id,
+    center_id: addr.centerId,
+    pdf_id: addr.pdfId,
+    zona: isLm ? `LM${cleanLm}` : addr.zona,
+    subzona: isLm ? '' : addr.subzona,
+    prog: addr.prog,
+    comune: addr.comune,
+    comune_norm: addr.comuneNorm,
+    frazione: addr.frazione,
+    tipo_strada: addr.tipoStrada,
+    tipo_strada_norm: addr.tipoStradaNorm,
+    nome_strada: addr.nomeStrada,
+    nome_strada_norm: addr.nomeStradaNorm,
+    nome_tokens: addr.nomeTokens,
+    civico_raw: addr.civicoRaw,
+    civico_num: addr.civicoNum,
+    civico_suffix: addr.civicoSuffix,
+    civico_start: addr.civicoStart,
+    civico_end: addr.civicoEnd,
+    parity: addr.parity,
+    is_snc: addr.isSnc,
+    scala: addr.scala,
+    note: addr.note,
+    raw_address: addr.rawAddress,
+    version_changed: versionChanged,
+    deleted: false,
+  };
+}
+
+async function fetchPagedTableRows(
   sb: SupabaseClient,
+  tableName: 'zone' | 'linee_mercato' | 'center_addresses',
   centerId: string,
   onlySinceVersion = 0
 ): Promise<Array<Record<string, unknown>>> {
@@ -230,7 +369,7 @@ async function fetchAllCenterAddresses(
 
   while (true) {
     let query = sb
-      .from('center_addresses')
+      .from(tableName)
       .select('*')
       .eq('center_id', centerId)
       .range(from, from + PAGE - 1);
@@ -242,7 +381,7 @@ async function fetchAllCenterAddresses(
     }
 
     const { data, error } = await query;
-    throwIfPgError(error, 'Errore caricamento indirizzi dal cloud.');
+    throwIfPgError(error, `Errore caricamento record (${tableName}) dal cloud.`);
     const batch = (data || []) as Array<Record<string, unknown>>;
     rows.push(...batch);
     if (batch.length < PAGE) break;
@@ -250,6 +389,36 @@ async function fetchAllCenterAddresses(
   }
 
   return rows;
+}
+
+async function fetchAllCenterZoneAndLm(
+  sb: SupabaseClient,
+  centerId: string,
+  onlySinceVersion = 0
+): Promise<{
+  split: boolean;
+  zoneRows: Array<Record<string, unknown>>;
+  lmRows: Array<Record<string, unknown>>;
+}> {
+  if (await hasSplitTables(sb)) {
+    const [zoneRows, lmRows] = await Promise.all([
+      fetchPagedTableRows(sb, 'zone', centerId, onlySinceVersion),
+      fetchPagedTableRows(sb, 'linee_mercato', centerId, onlySinceVersion),
+    ]);
+    return { split: true, zoneRows, lmRows };
+  }
+
+  const legacyRows = await fetchPagedTableRows(sb, 'center_addresses', centerId, onlySinceVersion);
+  const zoneRows: Array<Record<string, unknown>> = [];
+  const lmRows: Array<Record<string, unknown>> = [];
+  for (const r of legacyRows) {
+    if (r.tipo === 'LINEA_MERCATO' || /^LM\s*\d+/i.test(String(r.zona || ''))) {
+      lmRows.push(r);
+    } else {
+      zoneRows.push(r);
+    }
+  }
+  return { split: false, zoneRows, lmRows };
 }
 
 async function insertLog(
@@ -290,20 +459,30 @@ async function recomputeCloudCenterStats(
 
   const { data: pdfRows, error: pErr } = await sb
     .from('center_pdfs')
-    .select('zone_number')
+    .select('*')
     .eq('center_id', centerId)
     .eq('deleted', false);
   throwIfPgError(pErr, 'Errore lettura PDF del Centro.');
 
-  const addrRows = await fetchAllCenterAddresses(sb, centerId, 0);
+  const { zoneRows, lmRows } = await fetchAllCenterZoneAndLm(sb, centerId, 0);
 
   const zonesSet = new Set<string>();
   const comuniSet = new Set<string>();
   for (const p of pdfRows || []) {
-    if (p.zone_number) zonesSet.add(String(p.zone_number));
+    const mappedPdf = mapPdfRow(p as Record<string, unknown>);
+    if (mappedPdf.zoneNumber) {
+      zonesSet.add(
+        mappedPdf.tipo === 'LINEA_MERCATO' ? `LM${mappedPdf.zoneNumber}` : mappedPdf.zoneNumber
+      );
+    }
   }
-  for (const a of addrRows) {
+  for (const a of zoneRows) {
     if (a.zona) zonesSet.add(String(a.zona));
+    if (a.comune) comuniSet.add(String(a.comune));
+  }
+  for (const a of lmRows) {
+    const lmCode = String(a.linea_mercato || a.zona || '').replace(/^LM\s*/i, '');
+    if (lmCode) zonesSet.add(`LM${lmCode}`);
     if (a.comune) comuniSet.add(String(a.comune));
   }
 
@@ -316,7 +495,7 @@ async function recomputeCloudCenterStats(
     .update({
       version: nextVersion,
       pdf_count: (pdfRows || []).length,
-      address_count: addrRows.length,
+      address_count: zoneRows.length + lmRows.length,
       zones: Array.from(zonesSet).sort((a, b) => a.localeCompare(b, 'it', { numeric: true })),
       comuni: Array.from(comuniSet).sort((a, b) => a.localeCompare(b, 'it')),
       updated_at: new Date().toISOString(),
@@ -343,11 +522,13 @@ async function createAutoBackupSnapshot(
     .select('*')
     .eq('center_id', centerId)
     .eq('deleted', false);
-  const addrRows = await fetchAllCenterAddresses(sb, centerId, 0);
+  const { zoneRows, lmRows } = await fetchAllCenterZoneAndLm(sb, centerId, 0);
 
   const center = mapCenterRow(cRow as Record<string, unknown>);
   const pdfs = (pdfRows || []).map((r) => mapPdfRow(r as Record<string, unknown>));
-  const addresses = addrRows.map(mapAddressRow);
+  const zoneRecords = zoneRows.map((r) => mapAddressRow(r, 'ZONA'));
+  const lmRecords = lmRows.map((r) => mapAddressRow(r, 'LINEA_MERCATO'));
+  const addresses = [...zoneRecords, ...lmRecords];
 
   await sb.from('center_backups').insert({
     center_id: center.id,
@@ -409,7 +590,10 @@ export async function fetchCenterSyncDelta(
       .eq('deleted', false);
     throwIfPgError(pErr, 'Errore caricamento metadati PDF.');
 
-    const addrRows = await fetchAllCenterAddresses(sb, centerId, 0);
+    const { zoneRows, lmRows } = await fetchAllCenterZoneAndLm(sb, centerId, 0);
+    const upsertedZone = zoneRows.map((r) => mapAddressRow(r, 'ZONA'));
+    const upsertedLineeMercato = lmRows.map((r) => mapAddressRow(r, 'LINEA_MERCATO'));
+
     return {
       mode: 'full',
       center,
@@ -417,8 +601,12 @@ export async function fetchCenterSyncDelta(
       toVersion: center.version,
       upsertedPdfs: (pdfRows || []).map((r) => mapPdfRow(r as Record<string, unknown>)),
       deletedPdfIds: [],
-      upsertedAddresses: addrRows.map(mapAddressRow),
+      upsertedAddresses: [...upsertedZone, ...upsertedLineeMercato],
       deletedAddressIds: [],
+      upsertedZone,
+      deletedZoneIds: [],
+      upsertedLineeMercato,
+      deletedLineaMercatoIds: [],
     };
   }
 
@@ -438,14 +626,24 @@ export async function fetchCenterSyncDelta(
     }
   }
 
-  const changedAddrRows = await fetchAllCenterAddresses(sb, centerId, sinceVersion);
-  const upsertedAddresses: AddressRecord[] = [];
-  const deletedAddressIds: string[] = [];
-  for (const row of changedAddrRows) {
+  const { zoneRows, lmRows } = await fetchAllCenterZoneAndLm(sb, centerId, sinceVersion);
+  const upsertedZone: AddressRecord[] = [];
+  const deletedZoneIds: string[] = [];
+  for (const row of zoneRows) {
     if (row.deleted) {
-      deletedAddressIds.push(String(row.id));
+      deletedZoneIds.push(String(row.id));
     } else {
-      upsertedAddresses.push(mapAddressRow(row));
+      upsertedZone.push(mapAddressRow(row, 'ZONA'));
+    }
+  }
+
+  const upsertedLineeMercato: AddressRecord[] = [];
+  const deletedLineaMercatoIds: string[] = [];
+  for (const row of lmRows) {
+    if (row.deleted) {
+      deletedLineaMercatoIds.push(String(row.id));
+    } else {
+      upsertedLineeMercato.push(mapAddressRow(row, 'LINEA_MERCATO'));
     }
   }
 
@@ -456,8 +654,12 @@ export async function fetchCenterSyncDelta(
     toVersion: center.version,
     upsertedPdfs,
     deletedPdfIds,
-    upsertedAddresses,
-    deletedAddressIds,
+    upsertedAddresses: [...upsertedZone, ...upsertedLineeMercato],
+    deletedAddressIds: [...deletedZoneIds, ...deletedLineaMercatoIds],
+    upsertedZone,
+    deletedZoneIds,
+    upsertedLineeMercato,
+    deletedLineaMercatoIds,
   };
 }
 
@@ -1079,7 +1281,8 @@ export async function adminCheckDuplicatePdfApi(
   centerId: string,
   fileName: string,
   fileHash: string,
-  zoneNumber: string
+  zoneNumber: string,
+  tipo: PdfDocumentType = 'ZONA'
 ): Promise<{ duplicatePdf: PdfDocumentRecord | null; reason: string }> {
   const sb = requireSupabase();
   const { data, error } = await sb
@@ -1101,9 +1304,15 @@ export async function adminCheckDuplicatePdfApi(
     return { duplicatePdf: byName, reason: 'Stesso nome file nel Centro' };
   }
 
-  const byZone = pdfs.find((p) => p.zoneNumber === zoneNumber);
+  const byZone = pdfs.find((p) => p.tipo === tipo && p.zoneNumber === zoneNumber);
   if (byZone) {
-    return { duplicatePdf: byZone, reason: `Esiste già un libretto per la Zona ${zoneNumber}` };
+    return {
+      duplicatePdf: byZone,
+      reason:
+        tipo === 'LINEA_MERCATO'
+          ? `Esiste già un libretto per la Linea Mercato ${zoneNumber}`
+          : `Esiste già un libretto per la Zona ${zoneNumber}`,
+    };
   }
 
   return { duplicatePdf: null, reason: '' };
@@ -1122,6 +1331,13 @@ export async function adminUploadPdfApi(
 ): Promise<{ center: DeliveryCenter; pdf: PdfDocumentRecord }> {
   const sb = requireSupabase();
   const actorEmail = await getCurrentAdminEmail(sb);
+  const split = await hasSplitTables(sb);
+  const docTipo: PdfDocumentType = payload.pdfRecord.tipo ?? 'ZONA';
+  const targetTable = split
+    ? docTipo === 'LINEA_MERCATO'
+      ? 'linee_mercato'
+      : 'zone'
+    : 'center_addresses';
 
   const { data: cRow, error: cErr } = await sb
     .from('centers')
@@ -1146,10 +1362,23 @@ export async function adminUploadPdfApi(
       .update({ deleted: true, version_deleted: nextVersion })
       .eq('id', payload.replacePdfId);
 
-    await sb
-      .from('center_addresses')
-      .update({ deleted: true, version_changed: nextVersion })
-      .eq('pdf_id', payload.replacePdfId);
+    if (split) {
+      await Promise.all([
+        sb
+          .from('zone')
+          .update({ deleted: true, version_changed: nextVersion })
+          .eq('pdf_id', payload.replacePdfId),
+        sb
+          .from('linee_mercato')
+          .update({ deleted: true, version_changed: nextVersion })
+          .eq('pdf_id', payload.replacePdfId),
+      ]);
+    } else {
+      await sb
+        .from('center_addresses')
+        .update({ deleted: true, version_changed: nextVersion })
+        .eq('pdf_id', payload.replacePdfId);
+    }
 
     if (oldPdf?.storage_path) {
       await sb.storage.from('libretti-pdf').remove([String(oldPdf.storage_path)]).catch(() => {});
@@ -1168,10 +1397,11 @@ export async function adminUploadPdfApi(
       .catch(() => {});
   }
 
-  // Evita duplicazione indirizzi rispetto alle righe già attive del Centro
-  const existingRows = await fetchAllCenterAddresses(sb, centerId, 0);
+  // Deduplica solo all'interno della stessa tipologia/tabella (ZONE vs LINEE_MERCATO restano indipendenti!)
+  const { zoneRows, lmRows } = await fetchAllCenterZoneAndLm(sb, centerId, 0);
+  const samePoolRows = docTipo === 'LINEA_MERCATO' ? lmRows : zoneRows;
   const seenSig = new Set(
-    existingRows.map(
+    samePoolRows.map(
       (a) =>
         `${a.comune_norm}|${a.nome_strada_norm}|${String(a.civico_raw || '').toUpperCase()}|${a.zona}|${a.subzona}`
     )
@@ -1179,46 +1409,65 @@ export async function adminUploadPdfApi(
 
   const uniqueNewAddresses: AddressRecord[] = [];
   for (const addr of payload.addresses) {
-    const sig = `${addr.comuneNorm}|${addr.nomeStradaNorm}|${(addr.civicoRaw || '').toUpperCase()}|${addr.zona}|${addr.subzona}`;
-    if (seenSig.has(sig)) continue;
-    seenSig.add(sig);
-    uniqueNewAddresses.push({
+    const cleanAddr: AddressRecord = {
       ...addr,
+      tipo: docTipo,
+      lineaMercato: docTipo === 'LINEA_MERCATO' ? addr.lineaMercato || addr.zona : undefined,
+      subzona: docTipo === 'LINEA_MERCATO' ? '' : addr.subzona,
       centerId,
       pdfId: payload.pdfRecord.id,
       versionChanged: nextVersion,
-    });
+    };
+    const sig = `${cleanAddr.comuneNorm}|${cleanAddr.nomeStradaNorm}|${(cleanAddr.civicoRaw || '').toUpperCase()}|${cleanAddr.zona}|${cleanAddr.subzona}`;
+    if (seenSig.has(sig)) continue;
+    seenSig.add(sig);
+    uniqueNewAddresses.push(cleanAddr);
+  }
+
+  const pdfInsertBase: Record<string, unknown> = {
+    id: payload.pdfRecord.id,
+    center_id: centerId,
+    file_name: payload.pdfRecord.fileName,
+    file_hash: payload.pdfRecord.fileHash || '',
+    zone_number: payload.pdfRecord.zoneNumber,
+    frazionario: payload.pdfRecord.frazionario ?? null,
+    storage_path: storagePath,
+    file_size: payload.pdfRecord.fileSize,
+    page_count: payload.pdfRecord.pageCount,
+    extracted_count: uniqueNewAddresses.length,
+    extraction_method: payload.pdfRecord.extractionMethod,
+    version_added: nextVersion,
+    deleted: false,
+  };
+  if (split) {
+    pdfInsertBase.tipo = docTipo;
   }
 
   const { data: insertedPdf, error: pdfErr } = await sb
     .from('center_pdfs')
-    .insert({
-      id: payload.pdfRecord.id,
-      center_id: centerId,
-      file_name: payload.pdfRecord.fileName,
-      file_hash: payload.pdfRecord.fileHash || '',
-      zone_number: payload.pdfRecord.zoneNumber,
-      frazionario: payload.pdfRecord.frazionario ?? null,
-      storage_path: storagePath,
-      file_size: payload.pdfRecord.fileSize,
-      page_count: payload.pdfRecord.pageCount,
-      extracted_count: uniqueNewAddresses.length,
-      extraction_method: payload.pdfRecord.extractionMethod,
-      version_added: nextVersion,
-      deleted: false,
-    })
+    .insert(pdfInsertBase)
     .select('*')
     .single();
   throwIfPgError(pdfErr, 'Errore salvataggio metadati PDF.');
 
   const BATCH = 500;
   for (let i = 0; i < uniqueNewAddresses.length; i += BATCH) {
-    const chunk = uniqueNewAddresses.slice(i, i + BATCH).map((a) => addressToDbRow(a, nextVersion));
-    const { error: aErr } = await sb.from('center_addresses').insert(chunk);
+    const chunk = uniqueNewAddresses.slice(i, i + BATCH).map((a) => {
+      if (!split) return addressToLegacyDbRow(a, nextVersion);
+      return docTipo === 'LINEA_MERCATO'
+        ? addressToLineaMercatoDbRow(a, nextVersion)
+        : addressToZoneDbRow(a, nextVersion);
+    });
+    const { error: aErr } = await sb.from(targetTable).insert(chunk);
     throwIfPgError(aErr, 'Errore salvataggio indirizzi estratti.');
   }
 
   const updatedCenter = await recomputeCloudCenterStats(sb, centerId, true);
+
+  const label =
+    docTipo === 'LINEA_MERCATO'
+      ? `Linea Mercato ${payload.pdfRecord.zoneNumber}`
+      : `Zona ${payload.pdfRecord.zoneNumber}`;
 
   await insertLog(sb, {
     actorEmail,
@@ -1228,7 +1477,7 @@ export async function adminUploadPdfApi(
     centerName: updatedCenter.name,
     details: `${
       payload.duplicateResolution === 'replace' ? 'Sostituito' : 'Caricato'
-    } "${payload.pdfRecord.fileName}" (${uniqueNewAddresses.length} indirizzi, Zona ${payload.pdfRecord.zoneNumber})`,
+    } "${payload.pdfRecord.fileName}" (${uniqueNewAddresses.length} indirizzi, ${label})`,
   });
 
   return {
@@ -1244,6 +1493,7 @@ export async function adminDeletePdfApi(
 ): Promise<DeliveryCenter> {
   const sb = requireSupabase();
   const actorEmail = await getCurrentAdminEmail(sb);
+  const split = await hasSplitTables(sb);
 
   const { data: cRow, error: cErr } = await sb
     .from('centers')
@@ -1267,11 +1517,23 @@ export async function adminDeletePdfApi(
     .eq('id', pdfId);
   throwIfPgError(pErr, 'Errore eliminazione PDF.');
 
-  const { error: aErr } = await sb
-    .from('center_addresses')
-    .update({ deleted: true, version_changed: nextVersion })
-    .eq('pdf_id', pdfId);
-  throwIfPgError(aErr, 'Errore aggiornamento indirizzi eliminati.');
+  if (split) {
+    const [zErr, lmErr] = await Promise.all([
+      sb.from('zone').update({ deleted: true, version_changed: nextVersion }).eq('pdf_id', pdfId),
+      sb
+        .from('linee_mercato')
+        .update({ deleted: true, version_changed: nextVersion })
+        .eq('pdf_id', pdfId),
+    ]);
+    throwIfPgError(zErr.error, 'Errore aggiornamento tabella ZONE.');
+    throwIfPgError(lmErr.error, 'Errore aggiornamento tabella LINEE_MERCATO.');
+  } else {
+    const { error: aErr } = await sb
+      .from('center_addresses')
+      .update({ deleted: true, version_changed: nextVersion })
+      .eq('pdf_id', pdfId);
+    throwIfPgError(aErr, 'Errore aggiornamento indirizzi eliminati.');
+  }
 
   if (pdfRow?.storage_path) {
     await sb.storage.from('libretti-pdf').remove([String(pdfRow.storage_path)]).catch(() => {});
@@ -1296,6 +1558,7 @@ export async function adminRegenerateCenterDbApi(
 ): Promise<DeliveryCenter> {
   const sb = requireSupabase();
   const actorEmail = await getCurrentAdminEmail(sb);
+  const split = await hasSplitTables(sb);
 
   const { data: cRow, error: cErr } = await sb
     .from('centers')
@@ -1305,25 +1568,50 @@ export async function adminRegenerateCenterDbApi(
   throwIfPgError(cErr, 'Centro non trovato.');
 
   const nextVersion = Number(cRow?.version ?? 1) + 1;
-  const rows = await fetchAllCenterAddresses(sb, centerId, 0);
-  const seenSig = new Set<string>();
-  const duplicateIds: string[] = [];
+  const { zoneRows, lmRows } = await fetchAllCenterZoneAndLm(sb, centerId, 0);
 
-  for (const r of rows) {
-    const sig = `${r.comune_norm}|${r.nome_strada_norm}|${String(r.civico_raw || '').toUpperCase()}|${r.zona}|${r.subzona}`;
-    if (seenSig.has(sig)) {
-      duplicateIds.push(String(r.id));
-    } else {
-      seenSig.add(sig);
+  const findDuplicateIds = (rows: Array<Record<string, unknown>>): string[] => {
+    const seenSig = new Set<string>();
+    const dupIds: string[] = [];
+    for (const r of rows) {
+      const sig = `${r.comune_norm}|${r.nome_strada_norm}|${String(r.civico_raw || '').toUpperCase()}|${r.zona}|${r.subzona}`;
+      if (seenSig.has(sig)) {
+        dupIds.push(String(r.id));
+      } else {
+        seenSig.add(sig);
+      }
     }
-  }
+    return dupIds;
+  };
 
+  let removedCount = 0;
   const BATCH = 200;
-  for (let i = 0; i < duplicateIds.length; i += BATCH) {
-    await sb
-      .from('center_addresses')
-      .update({ deleted: true, version_changed: nextVersion })
-      .in('id', duplicateIds.slice(i, i + BATCH));
+
+  if (split) {
+    const zoneDups = findDuplicateIds(zoneRows);
+    const lmDups = findDuplicateIds(lmRows);
+    removedCount = zoneDups.length + lmDups.length;
+    for (let i = 0; i < zoneDups.length; i += BATCH) {
+      await sb
+        .from('zone')
+        .update({ deleted: true, version_changed: nextVersion })
+        .in('id', zoneDups.slice(i, i + BATCH));
+    }
+    for (let i = 0; i < lmDups.length; i += BATCH) {
+      await sb
+        .from('linee_mercato')
+        .update({ deleted: true, version_changed: nextVersion })
+        .in('id', lmDups.slice(i, i + BATCH));
+    }
+  } else {
+    const dupIds = [...findDuplicateIds(zoneRows), ...findDuplicateIds(lmRows)];
+    removedCount = dupIds.length;
+    for (let i = 0; i < dupIds.length; i += BATCH) {
+      await sb
+        .from('center_addresses')
+        .update({ deleted: true, version_changed: nextVersion })
+        .in('id', dupIds.slice(i, i + BATCH));
+    }
   }
 
   const updated = await recomputeCloudCenterStats(sb, centerId, true);
@@ -1333,7 +1621,7 @@ export async function adminRegenerateCenterDbApi(
     action: 'rigenerazione_db',
     centerId,
     centerName: updated.name,
-    details: `Database rigenerato e deduplicato (rimossi ${duplicateIds.length} duplicati, ${updated.addressCount} indirizzi attivi)`,
+    details: `Database rigenerato e deduplicato (rimossi ${removedCount} duplicati, ${updated.addressCount} indirizzi attivi)`,
   });
 
   return updated;
@@ -1369,6 +1657,13 @@ export async function adminReimportParsedPdfApi(
 ): Promise<{ center: DeliveryCenter; pdf: PdfDocumentRecord }> {
   const sb = requireSupabase();
   const actorEmail = await getCurrentAdminEmail(sb);
+  const split = await hasSplitTables(sb);
+  const docTipo: PdfDocumentType = payload.pdfRecord.tipo ?? 'ZONA';
+  const targetTable = split
+    ? docTipo === 'LINEA_MERCATO'
+      ? 'linee_mercato'
+      : 'zone'
+    : 'center_addresses';
 
   const { data: cRow, error: cErr } = await sb
     .from('centers')
@@ -1379,10 +1674,11 @@ export async function adminReimportParsedPdfApi(
 
   const nextVersion = Number((cRow as Record<string, unknown>).version ?? 1) + 1;
 
-  // Deduplica rispetto agli ALTRI PDF attivi del Centro (escludendo il PDF corrente che stiamo reimportando)
-  const existingRows = await fetchAllCenterAddresses(sb, centerId, 0);
+  // Deduplica rispetto agli ALTRI PDF attivi dello stesso tipo (escludendo il PDF corrente)
+  const { zoneRows, lmRows } = await fetchAllCenterZoneAndLm(sb, centerId, 0);
+  const samePoolRows = docTipo === 'LINEA_MERCATO' ? lmRows : zoneRows;
   const seenSig = new Set(
-    existingRows
+    samePoolRows
       .filter((a) => String(a.pdf_id) !== existingPdfId)
       .map(
         (a) =>
@@ -1392,44 +1688,75 @@ export async function adminReimportParsedPdfApi(
 
   const uniqueNewAddresses: AddressRecord[] = [];
   for (const addr of payload.addresses) {
-    const sig = `${addr.comuneNorm}|${addr.nomeStradaNorm}|${(addr.civicoRaw || '').toUpperCase()}|${addr.zona}|${addr.subzona}`;
-    if (seenSig.has(sig)) continue;
-    seenSig.add(sig);
-    uniqueNewAddresses.push({
+    const cleanAddr: AddressRecord = {
       ...addr,
+      tipo: docTipo,
+      lineaMercato: docTipo === 'LINEA_MERCATO' ? addr.lineaMercato || addr.zona : undefined,
+      subzona: docTipo === 'LINEA_MERCATO' ? '' : addr.subzona,
       centerId,
       pdfId: existingPdfId,
       versionChanged: nextVersion,
-    });
+    };
+    const sig = `${cleanAddr.comuneNorm}|${cleanAddr.nomeStradaNorm}|${(cleanAddr.civicoRaw || '').toUpperCase()}|${cleanAddr.zona}|${cleanAddr.subzona}`;
+    if (seenSig.has(sig)) continue;
+    seenSig.add(sig);
+    uniqueNewAddresses.push(cleanAddr);
   }
 
   // Segna come eliminati i vecchi record estratti da questo PDF prima di inserire i record ricostruiti
-  const { error: delOldErr } = await sb
-    .from('center_addresses')
-    .update({ deleted: true, version_changed: nextVersion })
-    .eq('pdf_id', existingPdfId)
-    .eq('deleted', false);
-  throwIfPgError(delOldErr, 'Errore pulizia vecchi indirizzi prima della reimportazione.');
+  if (split) {
+    const [zDel, lmDel] = await Promise.all([
+      sb
+        .from('zone')
+        .update({ deleted: true, version_changed: nextVersion })
+        .eq('pdf_id', existingPdfId)
+        .eq('deleted', false),
+      sb
+        .from('linee_mercato')
+        .update({ deleted: true, version_changed: nextVersion })
+        .eq('pdf_id', existingPdfId)
+        .eq('deleted', false),
+    ]);
+    throwIfPgError(zDel.error, 'Errore pulizia vecchi record ZONE.');
+    throwIfPgError(lmDel.error, 'Errore pulizia vecchi record LINEE_MERCATO.');
+  } else {
+    const { error: delOldErr } = await sb
+      .from('center_addresses')
+      .update({ deleted: true, version_changed: nextVersion })
+      .eq('pdf_id', existingPdfId)
+      .eq('deleted', false);
+    throwIfPgError(delOldErr, 'Errore pulizia vecchi indirizzi prima della reimportazione.');
+  }
 
   const BATCH = 500;
   for (let i = 0; i < uniqueNewAddresses.length; i += BATCH) {
-    const chunk = uniqueNewAddresses.slice(i, i + BATCH).map((a) => addressToDbRow(a, nextVersion));
-    const { error: aErr } = await sb.from('center_addresses').insert(chunk);
+    const chunk = uniqueNewAddresses.slice(i, i + BATCH).map((a) => {
+      if (!split) return addressToLegacyDbRow(a, nextVersion);
+      return docTipo === 'LINEA_MERCATO'
+        ? addressToLineaMercatoDbRow(a, nextVersion)
+        : addressToZoneDbRow(a, nextVersion);
+    });
+    const { error: aErr } = await sb.from(targetTable).insert(chunk);
     throwIfPgError(aErr, 'Errore salvataggio indirizzi reimportati.');
+  }
+
+  const pdfUpdatePayload: Record<string, unknown> = {
+    zone_number: payload.pdfRecord.zoneNumber,
+    frazionario: payload.pdfRecord.frazionario ?? null,
+    file_hash: payload.pdfRecord.fileHash || '',
+    page_count: payload.pdfRecord.pageCount,
+    extracted_count: uniqueNewAddresses.length,
+    extraction_method: payload.pdfRecord.extractionMethod,
+    version_added: nextVersion,
+    deleted: false,
+  };
+  if (split) {
+    pdfUpdatePayload.tipo = docTipo;
   }
 
   const { data: updatedPdfRow, error: pErr } = await sb
     .from('center_pdfs')
-    .update({
-      zone_number: payload.pdfRecord.zoneNumber,
-      frazionario: payload.pdfRecord.frazionario ?? null,
-      file_hash: payload.pdfRecord.fileHash || '',
-      page_count: payload.pdfRecord.pageCount,
-      extracted_count: uniqueNewAddresses.length,
-      extraction_method: payload.pdfRecord.extractionMethod,
-      version_added: nextVersion,
-      deleted: false,
-    })
+    .update(pdfUpdatePayload)
     .eq('id', existingPdfId)
     .select('*')
     .single();
@@ -1437,13 +1764,18 @@ export async function adminReimportParsedPdfApi(
 
   const updatedCenter = await recomputeCloudCenterStats(sb, centerId, true);
 
+  const label =
+    docTipo === 'LINEA_MERCATO'
+      ? `Linea Mercato ${payload.pdfRecord.zoneNumber}`
+      : `Zona ${payload.pdfRecord.zoneNumber}`;
+
   await insertLog(sb, {
     actorEmail,
     actorRole: 'admin',
     action: 'rigenerazione_db',
     centerId,
     centerName: updatedCenter.name,
-    details: `Reimportazione parser PDF "${payload.pdfRecord.fileName}" (Zona ${payload.pdfRecord.zoneNumber}): ${uniqueNewAddresses.length} indirizzi validi estratti`,
+    details: `Reimportazione parser PDF "${payload.pdfRecord.fileName}" (${label}): ${uniqueNewAddresses.length} indirizzi validi estratti`,
   });
 
   return {
@@ -1668,15 +2000,18 @@ export async function adminExportCenterApi(
     .select('*')
     .eq('center_id', centerId)
     .eq('deleted', false);
-  const addrRows = await fetchAllCenterAddresses(sb, centerId, 0);
+  const { zoneRows, lmRows } = await fetchAllCenterZoneAndLm(sb, centerId, 0);
 
   await createAutoBackupSnapshot(sb, centerId, 'export', actorEmail);
+
+  const zoneRecords = zoneRows.map((r) => mapAddressRow(r, 'ZONA'));
+  const lmRecords = lmRows.map((r) => mapAddressRow(r, 'LINEA_MERCATO'));
 
   return {
     exportedAt: new Date().toISOString(),
     center: mapCenterRow(cRow as Record<string, unknown>),
     pdfs: (pdfRows || []).map((r) => mapPdfRow(r as Record<string, unknown>)),
-    addresses: addrRows.map(mapAddressRow),
+    addresses: [...zoneRecords, ...lmRecords],
   };
 }
 
@@ -1686,6 +2021,7 @@ export async function adminRestoreBackupApi(
 ): Promise<DeliveryCenter> {
   const sb = requireSupabase();
   const actorEmail = await getCurrentAdminEmail(sb);
+  const split = await hasSplitTables(sb);
 
   type BackupPayload = {
     center?: DeliveryCenter;
@@ -1722,6 +2058,12 @@ export async function adminRestoreBackupApi(
     : Math.max(1, Number(payload.center.version || 1));
 
   // Rimuove eventuali righe esistenti del Centro per ripristinare pulito
+  if (split) {
+    await Promise.all([
+      sb.from('zone').delete().eq('center_id', centerId),
+      sb.from('linee_mercato').delete().eq('center_id', centerId),
+    ]);
+  }
   await sb.from('center_addresses').delete().eq('center_id', centerId);
   await sb.from('center_pdfs').delete().eq('center_id', centerId);
 
@@ -1739,35 +2081,70 @@ export async function adminRestoreBackupApi(
   throwIfPgError(upCenterErr, 'Errore ripristino Centro.');
 
   const pdfs = Array.isArray(payload.pdfs) ? payload.pdfs : [];
+  const pdfTipoMap = new Map<string, PdfDocumentType>();
   if (pdfs.length > 0) {
     const { error: pErr } = await sb.from('center_pdfs').insert(
-      pdfs.map((p) => ({
-        id: p.id,
-        center_id: centerId,
-        file_name: p.fileName,
-        file_hash: p.fileHash || '',
-        zone_number: p.zoneNumber || '1',
-        frazionario: p.frazionario ?? null,
-        storage_path: p.storagePath || '',
-        file_size: p.fileSize || 0,
-        page_count: p.pageCount || 0,
-        extracted_count: p.extractedCount || 0,
-        extraction_method: p.extractionMethod || 'native',
-        version_added: nextVersion,
-        deleted: false,
-      }))
+      pdfs.map((p) => {
+        const tipo = inferPdfTipo(p.tipo, p.fileName || '', p.zoneNumber || '1');
+        pdfTipoMap.set(p.id, tipo);
+        const row: Record<string, unknown> = {
+          id: p.id,
+          center_id: centerId,
+          file_name: p.fileName,
+          file_hash: p.fileHash || '',
+          zone_number: p.zoneNumber || '1',
+          frazionario: p.frazionario ?? null,
+          storage_path: p.storagePath || '',
+          file_size: p.fileSize || 0,
+          page_count: p.pageCount || 0,
+          extracted_count: p.extractedCount || 0,
+          extraction_method: p.extractionMethod || 'native',
+          version_added: nextVersion,
+          deleted: false,
+        };
+        if (split) row.tipo = tipo;
+        return row;
+      })
     );
     throwIfPgError(pErr, 'Errore ripristino metadati PDF.');
   }
 
   const addresses = Array.isArray(payload.addresses) ? payload.addresses : [];
+  const zoneBatchList: AddressRecord[] = [];
+  const lmBatchList: AddressRecord[] = [];
+  for (const a of addresses) {
+    const inferredTipo =
+      a.tipo ??
+      pdfTipoMap.get(a.pdfId) ??
+      (/^LM\s*\d+/i.test(a.zona || '') ? 'LINEA_MERCATO' : 'ZONA');
+    if (inferredTipo === 'LINEA_MERCATO') {
+      lmBatchList.push({ ...a, centerId, tipo: 'LINEA_MERCATO' });
+    } else {
+      zoneBatchList.push({ ...a, centerId, tipo: 'ZONA' });
+    }
+  }
+
   const BATCH = 500;
-  for (let i = 0; i < addresses.length; i += BATCH) {
-    const chunk = addresses
-      .slice(i, i + BATCH)
-      .map((a) => addressToDbRow({ ...a, centerId }, nextVersion));
-    const { error: aErr } = await sb.from('center_addresses').insert(chunk);
-    throwIfPgError(aErr, 'Errore ripristino indirizzi.');
+  if (split) {
+    for (let i = 0; i < zoneBatchList.length; i += BATCH) {
+      const chunk = zoneBatchList.slice(i, i + BATCH).map((a) => addressToZoneDbRow(a, nextVersion));
+      const { error: zErr } = await sb.from('zone').insert(chunk);
+      throwIfPgError(zErr, 'Errore ripristino tabella ZONE.');
+    }
+    for (let i = 0; i < lmBatchList.length; i += BATCH) {
+      const chunk = lmBatchList
+        .slice(i, i + BATCH)
+        .map((a) => addressToLineaMercatoDbRow(a, nextVersion));
+      const { error: lmErr } = await sb.from('linee_mercato').insert(chunk);
+      throwIfPgError(lmErr, 'Errore ripristino tabella LINEE_MERCATO.');
+    }
+  } else {
+    const merged = [...zoneBatchList, ...lmBatchList];
+    for (let i = 0; i < merged.length; i += BATCH) {
+      const chunk = merged.slice(i, i + BATCH).map((a) => addressToLegacyDbRow(a, nextVersion));
+      const { error: aErr } = await sb.from('center_addresses').insert(chunk);
+      throwIfPgError(aErr, 'Errore ripristino indirizzi.');
+    }
   }
 
   const restored = await recomputeCloudCenterStats(sb, centerId, false);
@@ -1790,15 +2167,33 @@ export async function adminGetDiagnosticsApi(_token: string): Promise<{
   cloudTotalStorageBytes: number;
 }> {
   const sb = requireSupabase();
-  const [centersRes, pdfsRes, addrsRes] = await Promise.all([
+  const split = await hasSplitTables(sb);
+
+  const [centersRes, pdfsRes] = await Promise.all([
     sb.from('centers').select('id', { count: 'exact', head: true }),
     sb.from('center_pdfs').select('file_size').eq('deleted', false),
-    sb.from('center_addresses').select('id', { count: 'exact', head: true }).eq('deleted', false),
   ]);
 
   throwIfPgError(centersRes.error, 'Errore diagnostica Centri.');
   throwIfPgError(pdfsRes.error, 'Errore diagnostica PDF.');
-  throwIfPgError(addrsRes.error, 'Errore diagnostica Indirizzi.');
+
+  let cloudAddressesCount = 0;
+  if (split) {
+    const [zRes, lmRes] = await Promise.all([
+      sb.from('zone').select('id', { count: 'exact', head: true }).eq('deleted', false),
+      sb.from('linee_mercato').select('id', { count: 'exact', head: true }).eq('deleted', false),
+    ]);
+    throwIfPgError(zRes.error, 'Errore diagnostica ZONE.');
+    throwIfPgError(lmRes.error, 'Errore diagnostica LINEE_MERCATO.');
+    cloudAddressesCount = (zRes.count ?? 0) + (lmRes.count ?? 0);
+  } else {
+    const addrsRes = await sb
+      .from('center_addresses')
+      .select('id', { count: 'exact', head: true })
+      .eq('deleted', false);
+    throwIfPgError(addrsRes.error, 'Errore diagnostica Indirizzi.');
+    cloudAddressesCount = addrsRes.count ?? 0;
+  }
 
   const totalBytes = (pdfsRes.data || []).reduce(
     (sum, r) => sum + Number((r as Record<string, unknown>).file_size ?? 0),
@@ -1809,7 +2204,7 @@ export async function adminGetDiagnosticsApi(_token: string): Promise<{
     backendMode: 'supabase',
     cloudCentersCount: centersRes.count ?? 0,
     cloudPdfsCount: (pdfsRes.data || []).length,
-    cloudAddressesCount: addrsRes.count ?? 0,
+    cloudAddressesCount,
     cloudTotalStorageBytes: totalBytes,
   };
 }
