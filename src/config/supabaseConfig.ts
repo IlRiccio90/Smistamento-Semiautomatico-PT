@@ -105,17 +105,54 @@ export function isPublishableKeySafe(key: string): boolean {
   return inspectPublishableKey(key).valid;
 }
 
-export const SUPABASE_URL: string = normalizeValue(
-  typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_SUPABASE_URL : ''
-);
+function readEnvSupabaseUrl(): { value: string; source: 'import.meta.env' | 'runtime-window' | 'none' } {
+  const fromImportMeta = normalizeValue(
+    typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_SUPABASE_URL : ''
+  );
+  if (fromImportMeta) {
+    return { value: fromImportMeta, source: 'import.meta.env' };
+  }
+  const fromWindow = normalizeValue(
+    typeof window !== 'undefined' ? window.__RUNTIME_SUPABASE_ENV__?.VITE_SUPABASE_URL : ''
+  );
+  if (fromWindow) {
+    return { value: fromWindow, source: 'runtime-window' };
+  }
+  return { value: '', source: 'none' };
+}
 
-export const SUPABASE_ANON_KEY: string = String(
-  typeof import.meta.env !== 'undefined'
-    ? import.meta.env.VITE_SUPABASE_ANON_KEY || ''
-    : ''
-)
-  .trim()
-  .replace(/^["']|["']$/g, '');
+function readEnvSupabaseAnonKey(): { value: string; source: 'import.meta.env' | 'runtime-window' | 'none' } {
+  const clean = (raw: unknown) =>
+    String(raw || '')
+      .trim()
+      .replace(/^["']|["']$/g, '');
+
+  const fromImportMeta = clean(
+    typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_SUPABASE_ANON_KEY || '' : ''
+  );
+  if (fromImportMeta) {
+    return { value: fromImportMeta, source: 'import.meta.env' };
+  }
+  const fromWindow = clean(
+    typeof window !== 'undefined' ? window.__RUNTIME_SUPABASE_ENV__?.VITE_SUPABASE_ANON_KEY || '' : ''
+  );
+  if (fromWindow) {
+    return { value: fromWindow, source: 'runtime-window' };
+  }
+  return { value: '', source: 'none' };
+}
+
+export function getSupabaseUrl(): string {
+  return readEnvSupabaseUrl().value;
+}
+
+export function getSupabaseAnonKey(): string {
+  return readEnvSupabaseAnonKey().value;
+}
+
+export const SUPABASE_URL: string = getSupabaseUrl();
+
+export const SUPABASE_ANON_KEY: string = getSupabaseAnonKey();
 
 export function getSupabaseBuildMeta(): {
   urlSource: string;
@@ -123,13 +160,31 @@ export function getSupabaseBuildMeta(): {
   buildMode: string;
   builtAt: string;
 } {
+  const urlRead = readEnvSupabaseUrl();
+  const keyRead = readEnvSupabaseAnonKey();
+
   if (typeof __SUPABASE_BUILD_META__ !== 'undefined') {
-    return __SUPABASE_BUILD_META__;
+    return {
+      urlSource:
+        __SUPABASE_BUILD_META__.urlSource !== 'none'
+          ? __SUPABASE_BUILD_META__.urlSource
+          : urlRead.value
+            ? `VITE_SUPABASE_URL (${urlRead.source})`
+            : 'none',
+      keySource:
+        __SUPABASE_BUILD_META__.keySource !== 'none'
+          ? __SUPABASE_BUILD_META__.keySource
+          : keyRead.value
+            ? `VITE_SUPABASE_ANON_KEY (${keyRead.source})`
+            : 'none',
+      buildMode: __SUPABASE_BUILD_META__.buildMode,
+      builtAt: __SUPABASE_BUILD_META__.builtAt,
+    };
   }
 
   return {
-    urlSource: SUPABASE_URL ? 'VITE_SUPABASE_URL' : 'none',
-    keySource: SUPABASE_ANON_KEY ? 'VITE_SUPABASE_ANON_KEY' : 'none',
+    urlSource: urlRead.value ? `VITE_SUPABASE_URL (${urlRead.source})` : 'none',
+    keySource: keyRead.value ? `VITE_SUPABASE_ANON_KEY (${keyRead.source})` : 'none',
     buildMode: 'runtime',
     builtAt: '',
   };
@@ -149,25 +204,27 @@ export interface SupabaseConfigInspection {
 
 export function inspectSupabaseConfig(): SupabaseConfigInspection {
   const buildMeta = getSupabaseBuildMeta();
+  const currentUrl = getSupabaseUrl();
+  const currentKey = getSupabaseAnonKey();
 
   let urlLoaded = false;
   let urlHost: string | null = null;
   let urlError: string | null = null;
 
-  if (!SUPABASE_URL) {
+  if (!currentUrl) {
     urlError = 'Variabile VITE_SUPABASE_URL mancante o vuota nella build.';
-  } else if (!isValidHttpUrl(SUPABASE_URL)) {
-    urlError = `VITE_SUPABASE_URL non valido ("${SUPABASE_URL}"): deve iniziare con https:// (es. https://xxxx.supabase.co).`;
+  } else if (!isValidHttpUrl(currentUrl)) {
+    urlError = `VITE_SUPABASE_URL non valido ("${currentUrl}"): deve iniziare con https:// (es. https://xxxx.supabase.co).`;
   } else {
     urlLoaded = true;
     try {
-      urlHost = new URL(SUPABASE_URL).host;
+      urlHost = new URL(currentUrl).host;
     } catch {
       urlHost = null;
     }
   }
 
-  const keyInspection = inspectPublishableKey(SUPABASE_ANON_KEY);
+  const keyInspection = inspectPublishableKey(currentKey);
   const keyLoaded = keyInspection.valid;
   const keyError = keyInspection.valid ? null : keyInspection.reason;
   const keyType = keyInspection.valid ? keyInspection.keyType : null;
@@ -188,3 +245,4 @@ export function inspectSupabaseConfig(): SupabaseConfigInspection {
 export function hasCentralizedSupabaseConfig(): boolean {
   return inspectSupabaseConfig().ready;
 }
+

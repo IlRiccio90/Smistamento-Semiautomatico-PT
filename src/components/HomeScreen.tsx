@@ -165,9 +165,9 @@ export function HomeScreen({
                 </h2>
               </div>
               <span className="text-xs font-mono font-bold text-red-800 bg-white border border-red-200 rounded-lg px-2.5 py-1 self-start sm:self-auto">
-                URL: {supabaseDiagnostics.urlLoaded ? 'SI' : 'NO'} · Key:{' '}
-                {supabaseDiagnostics.keyLoaded ? 'SI' : 'NO'} · Client:{' '}
-                {supabaseDiagnostics.clientInitialized ? 'SI' : 'NO'} · Connessione:{' '}
+                URL = {supabaseDiagnostics.urlLoaded ? 'SI' : 'NO'} · KEY ={' '}
+                {supabaseDiagnostics.keyLoaded ? 'SI' : 'NO'} · CLIENT ={' '}
+                {supabaseDiagnostics.clientInitialized ? 'SI' : 'NO'} · CONNESSIONE ={' '}
                 {supabaseDiagnostics.connected ? 'SI' : 'NO'}
               </span>
             </div>

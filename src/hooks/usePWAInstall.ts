@@ -19,8 +19,14 @@ export function usePWAInstall() {
   useEffect(() => {
     const updateSW = registerSW({
       immediate: true,
+      onRegisteredSW(_swUrl, registration) {
+        if (registration) {
+          void registration.update().catch(() => {});
+        }
+      },
       onNeedRefresh() {
         setUpdateAvailable(true);
+        void updateSW(true);
       },
       onOfflineReady() {
         // App pronta all'uso offline

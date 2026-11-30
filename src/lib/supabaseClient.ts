@@ -1,14 +1,16 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
+  getSupabaseAnonKey,
+  getSupabaseUrl,
   hasCentralizedSupabaseConfig,
   inspectPublishableKey,
   inspectSupabaseConfig,
-  SUPABASE_ANON_KEY,
-  SUPABASE_URL,
   type SupabaseConfigInspection,
 } from '../config/supabaseConfig';
 
 let cachedClient: SupabaseClient | null = null;
+let cachedUrl = '';
+let cachedAnonKey = '';
 let lastClientInitError: string | null = null;
 let lastClientInitStack: string | null = null;
 
@@ -128,6 +130,8 @@ export function getSupabaseInitError(): string | null {
 
 export function regenerateSupabaseClient(): SupabaseClient | null {
   cachedClient = null;
+  cachedUrl = '';
+  cachedAnonKey = '';
   lastClientInitError = null;
   lastClientInitStack = null;
   return getSupabaseClient();
@@ -135,18 +139,26 @@ export function regenerateSupabaseClient(): SupabaseClient | null {
 
 export function getSupabaseClient(): SupabaseClient | null {
   if (!hasCentralizedSupabaseConfig()) {
+    cachedClient = null;
+    cachedUrl = '';
+    cachedAnonKey = '';
     return null;
   }
 
-  if (!cachedClient) {
+  const currentUrl = getSupabaseUrl();
+  const currentKey = getSupabaseAnonKey();
+
+  if (!cachedClient || cachedUrl !== currentUrl || cachedAnonKey !== currentKey) {
     try {
-      cachedClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      cachedClient = createClient(currentUrl, currentKey, {
         auth: {
           persistSession: true,
           autoRefreshToken: true,
           detectSessionInUrl: true,
         },
       });
+      cachedUrl = currentUrl;
+      cachedAnonKey = currentKey;
       lastClientInitError = null;
       lastClientInitStack = null;
     } catch (err) {
@@ -155,6 +167,7 @@ export function getSupabaseClient(): SupabaseClient | null {
           ? `Errore createClient() Supabase: ${err.message}`
           : `Errore createClient() Supabase: ${String(err)}`;
       lastClientInitStack = compactStack(err);
+      cachedClient = null;
       return null;
     }
   }
@@ -164,8 +177,10 @@ export function getSupabaseClient(): SupabaseClient | null {
 export async function runSupabaseConnectionDiagnostics(): Promise<SupabaseConnectionDiagnostics> {
   const envInfo = detectRuntimeEnvironment();
   const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+  const currentUrl = getSupabaseUrl();
+  const currentKey = getSupabaseAnonKey();
   const inspection = inspectSupabaseConfig();
-  const keyInspection = inspectPublishableKey(SUPABASE_ANON_KEY);
+  const keyInspection = inspectPublishableKey(currentKey);
   const sdkImportValid = typeof createClient === 'function';
 
   const errorDetails: DiagnosticErrorDetail[] = [];
@@ -185,14 +200,14 @@ export async function runSupabaseConnectionDiagnostics(): Promise<SupabaseConnec
   if (inspection.urlError) {
     pushError({
       source: 'Configurazione VITE_SUPABASE_URL',
-      code: SUPABASE_URL ? 'INVALID_SUPABASE_URL' : 'MISSING_SUPABASE_URL',
+      code: currentUrl ? 'INVALID_SUPABASE_URL' : 'MISSING_SUPABASE_URL',
       message: inspection.urlError,
     });
   }
   if (inspection.keyError) {
     pushError({
       source: 'Configurazione VITE_SUPABASE_ANON_KEY',
-      code: SUPABASE_ANON_KEY ? 'INVALID_SUPABASE_KEY' : 'MISSING_SUPABASE_KEY',
+      code: currentKey ? 'INVALID_SUPABASE_KEY' : 'MISSING_SUPABASE_KEY',
       message: inspection.keyError,
     });
   }
@@ -279,12 +294,12 @@ export async function runSupabaseConnectionDiagnostics(): Promise<SupabaseConnec
       // 1. Verifica live rete + CORS + endpoint Auth (/auth/v1/settings)
       try {
         const authHeaders: Record<string, string> = {
-          apikey: SUPABASE_ANON_KEY,
+          apikey: currentKey,
         };
-        if (SUPABASE_ANON_KEY.startsWith('eyJ')) {
-          authHeaders.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
+        if (currentKey.startsWith('eyJ')) {
+          authHeaders.Authorization = `Bearer ${currentKey}`;
         }
-        const authResp = await fetch(`${SUPABASE_URL}/auth/v1/settings`, {
+        const authResp = await fetch(`${currentUrl}/auth/v1/settings`, {
           method: 'GET',
           mode: 'cors',
           headers: authHeaders,
@@ -296,7 +311,7 @@ export async function runSupabaseConnectionDiagnostics(): Promise<SupabaseConnec
             ok: true,
             statusLabel: `OK (HTTP ${authResp.status})`,
             httpStatus: authResp.status,
-            message: `Endpoint Auth raggiungibile senza blocchi CORS (${SUPABASE_URL}/auth/v1/settings).`,
+            message: `Endpoint Auth raggiungibile senza blocchi CORS (${currentUrl}/auth/v1/settings).`,
             rawSummary: `HTTP ${authResp.status} ${authResp.statusText || 'OK'} · ACAO: ${allowOrigin || 'consentito dal browser'}`,
           };
         } else {
@@ -325,7 +340,7 @@ export async function runSupabaseConnectionDiagnostics(): Promise<SupabaseConnec
           msg.toLowerCase().includes('networkerror') ||
           msg.toLowerCase().includes('cors');
         const fullMsg = isCorsOrNet
-          ? `Richiesta bloccata da errore di rete o CORS verso ${SUPABASE_URL}/auth/v1/settings (${msg}).`
+          ? `Richiesta bloccata da errore di rete o CORS verso ${currentUrl}/auth/v1/settings (${msg}).`
           : `Errore fetch verso Auth: ${msg}`;
         corsAndNetworkCheck = {
           ok: false,
@@ -600,7 +615,7 @@ export async function runSupabaseConnectionDiagnostics(): Promise<SupabaseConnec
   }
 
   const urlFormatMessage = inspection.urlLoaded
-    ? `Valido (${SUPABASE_URL})`
+    ? `Valido (${currentUrl})`
     : inspection.urlError || 'URL mancante o non valido';
 
   const keyFormatMessage = keyInspection.valid
@@ -612,9 +627,9 @@ export async function runSupabaseConnectionDiagnostics(): Promise<SupabaseConnec
     hostname: envInfo.hostname,
     origin: envInfo.origin,
     isOnline,
-    supabaseUrlUsed: SUPABASE_URL || '(non impostato)',
+    supabaseUrlUsed: currentUrl || '(non impostato)',
     keyVarName: 'VITE_SUPABASE_ANON_KEY',
-    keyPreview: maskKeyPreview(SUPABASE_ANON_KEY),
+    keyPreview: maskKeyPreview(currentKey),
     urlLoaded: inspection.urlLoaded,
     urlFormatValid: inspection.urlLoaded,
     urlFormatMessage,

@@ -10,11 +10,16 @@ export default defineConfig(({mode}) => {
   const cleanEnv = (v?: string) => (v || '').trim().replace(/^["']|["']$/g, '');
 
   const supabaseUrl = cleanEnv(process.env.VITE_SUPABASE_URL || env.VITE_SUPABASE_URL);
-  const supabaseAnonKey = cleanEnv(
+  const rawAnonKey = cleanEnv(
     process.env.VITE_SUPABASE_ANON_KEY || env.VITE_SUPABASE_ANON_KEY
   );
+  const supabaseAnonKey =
+    rawAnonKey && !rawAnonKey.startsWith('sb_secret_') ? rawAnonKey : '';
 
   return {
+    build: {
+      emptyOutDir: true,
+    },
     define: {
       'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(supabaseUrl),
       'import.meta.env.VITE_SUPABASE_ANON_KEY': JSON.stringify(supabaseAnonKey),
@@ -65,6 +70,9 @@ export default defineConfig(({mode}) => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2,mjs}'],
           navigateFallback: '/index.html',

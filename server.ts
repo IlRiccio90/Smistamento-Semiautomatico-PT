@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -449,6 +450,10 @@ async function startServer() {
     }
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint API non trovato.' });
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -461,9 +466,52 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    const indexHtmlPath = path.join(distPath, 'index.html');
+
+    const buildSafePublicEnvScript = (): string => {
+      const clean = (v?: string) => (v || '').trim().replace(/^["']|["']$/g, '');
+      const url = clean(process.env.VITE_SUPABASE_URL);
+      const rawKey = clean(process.env.VITE_SUPABASE_ANON_KEY);
+
+      let safeKey = rawKey;
+      if (safeKey.startsWith('sb_secret_')) {
+        safeKey = '';
+      } else if (safeKey.startsWith('eyJ')) {
+        try {
+          const parts = safeKey.split('.');
+          if (parts.length === 3) {
+            const payload = JSON.parse(
+              Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+            ) as { role?: string };
+            if (payload?.role === 'service_role') {
+              safeKey = '';
+            }
+          }
+        } catch {
+          safeKey = '';
+        }
+      }
+
+      if (!url && !safeKey) return '';
+      const serialized = JSON.stringify({
+        VITE_SUPABASE_URL: url,
+        VITE_SUPABASE_ANON_KEY: safeKey,
+      }).replace(/</g, '\\u003c');
+      return `<script>window.__RUNTIME_SUPABASE_ENV__=${serialized};</script>`;
+    };
+
+    app.use(express.static(distPath, { index: false }));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res.status(500).send('Build di produzione non trovata (dist/index.html mancante).');
+      }
+      const rawHtml = fs.readFileSync(indexHtmlPath, 'utf8');
+      const envScript = buildSafePublicEnvScript();
+      const html = envScript
+        ? rawHtml.replace('</head>', `${envScript}</head>`)
+        : rawHtml;
+      res.type('html').send(html);
     });
   }
 

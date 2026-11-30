@@ -218,6 +218,33 @@ grant select, insert, update, delete on public.center_backups to authenticated;`
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {[
+                  { label: 'URL', ok: diagnostics.urlLoaded },
+                  { label: 'KEY', ok: diagnostics.keyLoaded },
+                  { label: 'CLIENT', ok: diagnostics.clientInitialized },
+                  { label: 'CONNESSIONE', ok: diagnostics.connected },
+                ].map((metric) => (
+                  <div
+                    key={metric.label}
+                    className={`rounded-2xl border px-3.5 py-3 flex items-center justify-between gap-2 ${
+                      metric.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50 border-red-200 text-red-800'
+                    }`}
+                  >
+                    <span className="font-mono text-xs sm:text-sm font-extrabold">
+                      {metric.label} = {metric.ok ? 'SI' : 'NO'}
+                    </span>
+                    {metric.ok ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <XCircle className="w-4 h-4 shrink-0" />
+                    )}
+                  </div>
+                ))}
+              </div>
+
               <div className="divide-y divide-slate-100">
                 <div className="py-3.5 flex items-center justify-between gap-3">
                   <div className="min-w-0">
