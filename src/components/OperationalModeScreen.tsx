@@ -7,13 +7,21 @@ import {
   Mic,
   MicOff,
   Search,
+  Settings,
   ShieldAlert,
+  Smartphone,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
-import { useCallback, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useMemo, useRef, useState, type FormEvent } from 'react';
 import { buildCenterIndex, searchAddressInIndex } from '../engine/searchEngine';
-import { formatReliableZoneSpeech, useVoiceSorting } from '../hooks/useVoiceSorting';
+import {
+  formatReliableZoneSpeech,
+  triggerReliabilityVibration,
+  useVoiceSorting,
+  type SpeakZoneOptions,
+} from '../hooks/useVoiceSorting';
 import type {
   AddressRecord,
   DeliveryCenter,
@@ -68,16 +76,30 @@ export function OperationalModeScreen({
   const [lastQuery, setLastQuery] = useState('');
   const [searchResult, setSearchResult] = useState<SearchOutput | null>(null);
   const [history, setHistory] = useState<SortingHistoryItem[]>([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [voiceTestFeedback, setVoiceTestFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   const searchIndex = useMemo(
     () => buildCenterIndex(center.id, addresses),
     [center.id, addresses]
   );
 
-  const speakRef = { current: (_z: string, _s: string, _c: number) => {} };
+  const speakZoneRef = useRef<
+    (z: string, s: string, c: number, opts?: SpeakZoneOptions) => boolean
+  >(() => false);
+  const skipDuplicateRef = useRef<(addressKey?: string) => boolean>(() => false);
+  const vibrationEnabledRef = useRef<boolean>(true);
 
   const executeLookup = useCallback(
-    (queryText: string, shouldSpeak: boolean, speechConfidence?: number) => {
+    (
+      queryText: string,
+      shouldSpeak: boolean,
+      speechConfidence?: number,
+      options?: { forceSpeak?: boolean }
+    ) => {
       const cleaned = queryText.trim();
       if (!cleaned) return;
       setLastQuery(cleaned);
@@ -88,7 +110,20 @@ export function OperationalModeScreen({
 
       if (output.best) {
         const best = output.best;
+        const addressKey = best.record.id;
+        const isDuplicateWithin3s =
+          !options?.forceSpeak && skipDuplicateRef.current(addressKey);
+
         setHistory((prev) => {
+          if (
+            prev[0] &&
+            prev[0].code === best.code &&
+            prev[0].indirizzo ===
+              `${best.record.tipoStrada} ${best.record.nomeStrada}${best.record.civicoRaw ? ' ' + best.record.civicoRaw : ''}` &&
+            Date.now() - prev[0].timestamp < 3000
+          ) {
+            return prev;
+          }
           const item: SortingHistoryItem = {
             id: crypto.randomUUID(),
             timestamp: Date.now(),
@@ -102,8 +137,12 @@ export function OperationalModeScreen({
           return [item, ...prev.slice(0, 5)];
         });
 
-        if (shouldSpeak) {
-          speakRef.current(best.record.zona, best.record.subzona, best.confidence);
+        if (shouldSpeak && !isDuplicateWithin3s) {
+          triggerReliabilityVibration(best.reliabilityTier, vibrationEnabledRef.current);
+          speakZoneRef.current(best.record.zona, best.record.subzona, best.confidence, {
+            addressKey,
+            force: options?.forceSpeak,
+          });
         }
       }
     },
@@ -118,12 +157,20 @@ export function OperationalModeScreen({
     },
   });
 
-  speakRef.current = voice.speakZoneCode;
+  speakZoneRef.current = voice.speakZoneCode;
+  skipDuplicateRef.current = voice.shouldSkipDuplicateAddress;
+  vibrationEnabledRef.current = voice.vibrationEnabled;
 
   const handleManualSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!manualQuery.trim()) return;
+    voice.unlockSpeechEngine();
     executeLookup(manualQuery, true, 1);
+  };
+
+  const handleRunVoiceTest = () => {
+    const res = voice.testVoice();
+    setVoiceTestFeedback(res);
   };
 
   const bestMatch = searchResult?.best ?? null;
@@ -158,24 +205,46 @@ export function OperationalModeScreen({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => voice.setVoiceMuted((m) => !m)}
-            aria-label={voice.voiceMuted ? 'Riattiva sintesi vocale' : 'Silenzia sintesi vocale'}
-            className="min-h-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
-          >
-            {voice.voiceMuted ? (
-              <>
-                <VolumeX className="w-4 h-4 text-red-300" />
-                <span className="hidden sm:inline">Voce Off</span>
-              </>
-            ) : (
-              <>
-                <Volume2 className="w-4 h-4 text-[#FFD100]" />
-                <span className="hidden sm:inline">Voce On</span>
-              </>
-            )}
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                voice.unlockSpeechEngine();
+                voice.setVoiceEnabled((v) => !v);
+              }}
+              aria-label={voice.voiceEnabled ? 'Voce attivata' : 'Voce disattivata'}
+              className={`min-h-[42px] px-2.5 sm:px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors ${
+                voice.voiceEnabled
+                  ? 'bg-white/12 hover:bg-white/20 text-white'
+                  : 'bg-red-500/25 border border-red-300/40 text-red-100'
+              }`}
+            >
+              {voice.voiceEnabled ? (
+                <>
+                  <Volume2 className="w-4 h-4 text-[#FFD100]" />
+                  <span className="hidden sm:inline">Voce On</span>
+                </>
+              ) : (
+                <>
+                  <VolumeX className="w-4 h-4 text-red-300" />
+                  <span className="hidden sm:inline">Voce Off</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                voice.unlockSpeechEngine();
+                setShowSettings(true);
+              }}
+              aria-label="Impostazioni sintesi vocale"
+              className="min-h-[42px] px-2.5 sm:px-3 rounded-xl bg-white/12 hover:bg-white/20 text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+            >
+              <Settings className="w-4 h-4 text-[#FFD100]" />
+              <span>Impostazioni</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -237,13 +306,16 @@ export function OperationalModeScreen({
 
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                voice.unlockSpeechEngine();
+                triggerReliabilityVibration(bestMatch.reliabilityTier, voice.vibrationEnabled);
                 voice.speakZoneCode(
                   bestMatch.record.zona,
                   bestMatch.record.subzona,
-                  bestMatch.confidence
-                )
-              }
+                  bestMatch.confidence,
+                  { addressKey: bestMatch.record.id, force: true }
+                );
+              }}
               title="Tocca per riascoltare"
               className="my-1 font-mono font-black tracking-tight leading-none text-[6rem] sm:text-[8.5rem] md:text-[10rem] tabular-nums select-none active:scale-95 transition-transform"
             >
@@ -289,14 +361,17 @@ export function OperationalModeScreen({
                         key={alt.record.id}
                         type="button"
                         onClick={() => {
+                          voice.unlockSpeechEngine();
                           setSearchResult({
                             ...searchResult,
                             best: alt,
                           });
+                          triggerReliabilityVibration(alt.reliabilityTier, voice.vibrationEnabled);
                           voice.speakZoneCode(
                             alt.record.zona,
                             alt.record.subzona,
-                            alt.confidence
+                            alt.confidence,
+                            { addressKey: alt.record.id, force: true }
                           );
                         }}
                         className={`min-h-[48px] px-3 py-2 rounded-xl text-left transition-colors ${tierStyles.altBtn}`}
@@ -347,6 +422,19 @@ export function OperationalModeScreen({
               <p className="text-xs sm:text-sm font-semibold text-[#002677]/80">
                 Attiva il microfono continuo qui sotto e leggi ad alta voce l’indirizzo dalla corrispondenza. Tutte le ricerche avvengono sul database locale.
               </p>
+              <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    voice.unlockSpeechEngine();
+                    setShowSettings(true);
+                  }}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#002677] hover:bg-[#001D5C] text-white font-bold text-xs inline-flex items-center gap-1.5"
+                >
+                  <Settings className="w-4 h-4 text-[#FFD100]" />
+                  <span>Impostazioni e Test Voce</span>
+                </button>
+              </div>
             </div>
           </section>
         )}
@@ -359,7 +447,10 @@ export function OperationalModeScreen({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => executeLookup(item.query, true, 1)}
+                onClick={() => {
+                  voice.unlockSpeechEngine();
+                  executeLookup(item.query, true, 1, { forceSpeak: true });
+                }}
                 className="min-h-[40px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-left shrink-0 flex items-center gap-2"
               >
                 <span
@@ -435,6 +526,151 @@ export function OperationalModeScreen({
           </button>
         </section>
       </main>
+
+      {/* Modal Impostazioni Sintesi Vocale & Vibrazione */}
+      {showSettings && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs overflow-y-auto flex items-start justify-center p-4 pb-dialog-safe text-[#0A1628]"
+          onClick={() => setShowSettings(false)}
+        >
+          <div
+            className="bg-white rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-5 my-auto max-h-[max(260px,calc(100dvh-272px))] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-[#003399] text-[#FFD100] flex items-center justify-center shrink-0">
+                  <Settings className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-extrabold text-[#003399]">
+                    Impostazioni Voce e Vibrazione
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    Sintesi vocale italiana ad alto volume e feedback tattile
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Chiudi impostazioni"
+                onClick={() => setShowSettings(false)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Voce attivata / disattivata */}
+            <div className="rounded-2xl border border-slate-200 p-4 space-y-3 bg-slate-50/70">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-extrabold text-[#0A1628]">
+                    Sintesi Vocale Automatica
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    Voce: {voice.selectedVoiceName || 'Italiana (it-IT)'} · Volume massimo (100%)
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  voice.unlockSpeechEngine();
+                  voice.setVoiceEnabled((prev) => !prev);
+                }}
+                className={`w-full min-h-[48px] px-4 rounded-xl font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors ${
+                  voice.voiceEnabled
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                    : 'bg-slate-200 hover:bg-slate-300 text-slate-800'
+                }`}
+              >
+                {voice.voiceEnabled ? (
+                  <>
+                    <Volume2 className="w-5 h-5" />
+                    <span>Voce attivata</span>
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="w-5 h-5" />
+                    <span>Voce disattivata</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* Pulsante Test Voce */}
+            <div className="rounded-2xl border border-[#003399]/20 p-4 space-y-3 bg-blue-50/50">
+              <div>
+                <p className="text-sm font-extrabold text-[#003399]">
+                  Test Automatico Sintesi Vocale
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Verifica il funzionamento dell’audio su browser mobile Android e PWA installata pronunciando “Sintesi vocale operativa”.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRunVoiceTest}
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#FFD100] hover:bg-[#EBC000] text-[#002677] font-extrabold text-sm inline-flex items-center justify-center gap-2 shadow-xs"
+              >
+                <Volume2 className="w-5 h-5" />
+                <span>Test Voce</span>
+              </button>
+
+              {voiceTestFeedback && (
+                <div
+                  className={`rounded-xl border px-3 py-2.5 text-xs font-semibold ${
+                    voiceTestFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-red-50 border-red-200 text-red-800'
+                  }`}
+                >
+                  {voiceTestFeedback.message}
+                </div>
+              )}
+            </div>
+
+            {/* Vibrazione */}
+            <div className="rounded-2xl border border-slate-200 p-4 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-sm font-extrabold text-[#0A1628] inline-flex items-center gap-1.5">
+                    <Smartphone className="w-4 h-4 text-[#003399]" />
+                    <span>Vibrazione Conferma Risultato</span>
+                  </p>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Verde (≥95%): 1 vibrazione · Giallo (80–94%): 2 vibrazioni · Rosso (&lt;80%): 3 vibrazioni
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => voice.setVibrationEnabled((v) => !v)}
+                className={`w-full min-h-[46px] px-4 rounded-xl font-bold text-xs sm:text-sm border transition-colors ${
+                  voice.vibrationEnabled
+                    ? 'bg-[#003399] border-[#003399] text-white'
+                    : 'bg-white border-slate-300 text-slate-700'
+                }`}
+              >
+                {voice.vibrationEnabled ? 'Vibrazione attivata' : 'Vibrazione disattivata'}
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowSettings(false)}
+                className="w-full min-h-[48px] rounded-xl border border-slate-300 font-bold text-sm text-slate-700 hover:bg-slate-50"
+              >
+                Chiudi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
